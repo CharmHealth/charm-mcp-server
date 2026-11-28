@@ -54,6 +54,12 @@ def test_a_forwarded_session_is_a_user_credential(monkeypatch) -> None:
     assert ctx.access_token is None and ctx.refresh_token is None
 
 
+def test_the_app_group_is_trimmed_as_on_the_bearer_path(monkeypatch) -> None:
+    _fake_headers(monkeypatch, _session_headers(**{"x-account-id": f" {APP_GROUP} "}))
+
+    assert resolve_auth("findPatients").account_id == APP_GROUP
+
+
 def test_the_session_never_appears_in_the_contexts_repr(monkeypatch) -> None:
     _fake_headers(monkeypatch, _session_headers())
 

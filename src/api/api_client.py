@@ -132,9 +132,7 @@ class CharmHealthAPIClient:
                 "Content-Type": "application/json",
                 "Cache-Control": "no-cache"
             }
-            if self._chis_session:
-                del headers["api_key"]
-            elif self.chis:
+            if self._chis_session or self.chis:
                 # api_key is the Zoho API's header; a CHIS caller has none to send.
                 headers.pop("api_key")
             self._client = httpx.AsyncClient(

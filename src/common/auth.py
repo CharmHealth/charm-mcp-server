@@ -220,7 +220,6 @@ def resolve_auth(tool_name: str) -> AuthContext:
             raise ToolError(
                 "Send one credential: x-chis-acting-session or an access token, not both."
             )
-        account_id = headers.get("x-account-id")
         cookie_name = headers.get("x-chis-session-cookie-name")
         # Fail closed on anything malformed. Never echo the session in the error.
         if not _CHIS_SESSION.fullmatch(chis_session):
