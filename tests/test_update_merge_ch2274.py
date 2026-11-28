@@ -294,3 +294,80 @@ async def test_task_new_reminders_without_any_due_date_send_no_write(monkeypatch
         await task_management.manageTasks(action="update", task_id="t1", reminder_options="On Due Date")
 
     assert fake.puts() == []
+
+
+# --- procedures ---------------------------------------------------------------
+
+from tools import billing  # noqa: E402
+
+PROC_PATH = "/patients/p1/encounters/e1/procedures"
+
+
+class _FakeBillingEHR(_FakeEHR):
+    async def post(self, endpoint, data=None, params=None):
+        self.calls.append(("POST", endpoint, data))
+        return {"procedures": [{"consultation_cpt_map_id": "cpt1"}]}
+
+    def posts(self):
+        return [c for c in self.calls if c[0] == "POST"]
+
+
+def _procedures(**overrides):
+    p = {
+        "consultation_cpt_map_id": "cpt1", "code_id": "c9", "code_number": "99213",
+        "item_charge": "150.00", "item_quantity": "1.0", "place_of_service": "11",
+        "modifier_1": "25", "modifier_2": "", "modifier_3": None, "modifier_4": None,
+        "claim_comments": "Extended visit", "related_diagnosis_ids": ["dx1", "dx2"],
+        "is_cpt_level_dx_ordering_available": True,
+    }
+    p.update(overrides)
+    return {"procedures": [{"consultation_cpt_map_id": "other", "code_id": "c1"}, p]}
+
+
+async def test_procedure_charge_only_update_keeps_modifiers_and_diagnosis_links(monkeypatch):
+    """Ticket test case 3."""
+    fake = _FakeBillingEHR(get={PROC_PATH: _procedures()})
+    _patch(monkeypatch, billing, fake)
+
+    await billing.manageEncounterProcedures(
+        action="update", patient_id="p1", encounter_id="e1",
+        consultation_cpt_map_id="cpt1", item_charge=175.0,
+    )
+
+    assert fake.posts()[0][2] == {"procedures": [{
+        "consultation_cpt_map_id": "cpt1",
+        "code_id": "c9",
+        "item_charge": 175.0,
+        "item_quantity": "1.0",
+        "place_of_service": "11",
+        "modifier_1": "25",
+        "claim_comments": "Extended visit",
+        "related_diagnosis_ids": ["dx1", "dx2"],
+        "is_cpt_level_dx_ordering_available": True,
+    }]}
+
+
+async def test_procedure_caller_diagnosis_links_replace_the_stored_ones(monkeypatch):
+    fake = _FakeBillingEHR(get={PROC_PATH: _procedures()})
+    _patch(monkeypatch, billing, fake)
+
+    await billing.manageEncounterProcedures(
+        action="update", patient_id="p1", encounter_id="e1",
+        consultation_cpt_map_id="cpt1", related_diagnosis_ids="dx3",
+    )
+
+    assert fake.posts()[0][2]["procedures"][0]["related_diagnosis_ids"] == ["dx3"]
+
+
+@pytest.mark.parametrize("reply", [{"error": "HTTP 500"}, {"procedures": []}, _procedures(consultation_cpt_map_id="x")])
+async def test_procedure_not_found_sends_no_write(monkeypatch, reply):
+    fake = _FakeBillingEHR(get={PROC_PATH: reply})
+    _patch(monkeypatch, billing, fake)
+
+    with pytest.raises(ToolError, match="nothing was changed"):
+        await billing.manageEncounterProcedures(
+            action="update", patient_id="p1", encounter_id="e1",
+            consultation_cpt_map_id="cpt1", item_charge=1.0,
+        )
+
+    assert fake.posts() == []
