@@ -275,8 +275,27 @@ async def test_task_explicit_empty_comments_still_clears(monkeypatch):
     assert fake.puts()[0][2]["comments"] == ""
 
 
+@pytest.mark.parametrize("raw, expected", [
+    # Midnight on 10 Sep 2026 in the EHR server's timezone, as GET /tasks returns it.
+    ("1789023600000", "2026-09-10"),  # Pacific daylight time: 07:00 UTC
+    (1789027200000, "2026-09-10"),    # Pacific standard time: 08:00 UTC
+    ("1788998400000", "2026-09-10"),  # UTC: 00:00 UTC
+    ("1788978600000", "2026-09-10"),  # India: 18:30 UTC the day before
+    ("2026-09-10", "2026-09-10"),
+])
+async def test_task_epoch_due_date_is_carried_with_reminders(monkeypatch, raw, expected):
+    fake = _task_fake({"All": [[_task(due_date=raw)]]})
+    _patch(monkeypatch, task_management, fake)
+
+    await task_management.manageTasks(action="update", task_id="t1", status="Completed")
+
+    sent = fake.puts()[0][2]
+    assert sent["due_date"] == expected
+    assert sent["reminder_options"] == "On Due Date,3 Days Before"
+
+
 async def test_task_unreadable_due_date_drops_reminders_and_says_so(monkeypatch):
-    fake = _task_fake({"All": [[_task(due_date=1764547200000)]]})
+    fake = _task_fake({"All": [[_task(due_date="next week")]]})
     _patch(monkeypatch, task_management, fake)
 
     result = await task_management.manageTasks(action="update", task_id="t1", task="x")

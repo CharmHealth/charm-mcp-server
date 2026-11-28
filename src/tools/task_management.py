@@ -2,7 +2,7 @@ from fastmcp import FastMCP, Context
 from common.auth import resolve_auth
 from common.app_views import app_result
 from typing import Optional, Dict, Any, Literal, List
-from datetime import date
+from datetime import date, timedelta
 import logging
 import re
 
@@ -27,6 +27,28 @@ _TASK_LOOKUP_PER_PAGE = 200  # the EHR's maximum page size
 _TASK_LOOKUP_MAX_PAGES = 10  # per view: up to 2,000 tasks each
 
 _ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_DAY_MS = 86_400_000
+
+
+def _task_due_date(value: Any) -> Optional[str]:
+    """The task's due date as YYYY-MM-DD, or None when it can't be read.
+
+    `GET /tasks` returns the due date as epoch milliseconds. The EHR stores a
+    plain date and hands it back as midnight in the EHR server's own timezone
+    (`java.sql.Date`), the same for every practice. Rounding to the nearest
+    UTC midnight gives the stored date for any server timezone from UTC-11 to
+    UTC+12. A Pacific server's midnight is 07:00 or 08:00 UTC, which rounds
+    down to the same day.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if _ISO_DATE.match(text):
+        return text[:10]
+    if text.isdigit() and 12 <= len(text) <= 14:
+        days = (int(text) + _DAY_MS // 2) // _DAY_MS
+        return (date(1970, 1, 1) + timedelta(days=days)).isoformat()
+    return None
 
 
 async def _find_task(client: CharmHealthAPIClient, task_id: str) -> Optional[Dict[str, Any]]:
@@ -56,14 +78,13 @@ def _task_carry_over(t: Dict[str, Any]) -> Dict[str, Any]:
     the task list when they aren't sent, but the due date is carried anyway:
     the EHR only accepts reminders when a due date is in the same request.
 
-    The due date is carried only when the read returns it as YYYY-MM-DD, the
-    form the update parses (`java.sql.Date.valueOf`).
+    The read returns the due date as epoch milliseconds, and the update parses
+    only YYYY-MM-DD (`java.sql.Date.valueOf`). `_task_due_date` converts it.
     """
     owner = t.get("owner") if isinstance(t.get("owner"), dict) else {}
     tasklist = t.get("tasklist") if isinstance(t.get("tasklist"), dict) else {}
     patient = t.get("patient") if isinstance(t.get("patient"), dict) else {}
-    due = t.get("due_date")
-    due_date = str(due)[:10] if due is not None and _ISO_DATE.match(str(due)) else None
+    due_date = _task_due_date(t.get("due_date"))
     reminder_names = [
         r.get("reminder_option") for r in (t.get("reminders") or [])
         if isinstance(r, dict) and r.get("reminder_option")
@@ -231,8 +252,9 @@ async def manageTasks(
                     guidance_notes = []
                     if "reminder_options" in update_data and "due_date" not in update_data:
                         # The EHR refuses reminders without a due date in the
-                        # same request. This only happens when the task's due
-                        # date couldn't be read back in a usable format.
+                        # same request. This happens when the task has no due
+                        # date, or its due date came back in a form
+                        # `_task_due_date` doesn't read.
                         if changes["reminder_options"] is not None:
                             return {
                                 "error": "reminder_options needs a due_date, and the task's current due date couldn't be read; nothing was changed.",
