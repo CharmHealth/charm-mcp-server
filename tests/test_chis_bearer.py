@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from fastmcp.exceptions import ToolError
 
 from api.api_client import CharmHealthAPIClient
 from common import auth as auth_module
@@ -60,6 +61,33 @@ def test_bearer_with_account_id_is_a_chis_caller(monkeypatch) -> None:
     assert ctx.account_id == ACCOUNT
     assert ctx.base_url == "https://ehr.test/api/ehr/v1"
     assert ctx.client_kwargs()["account_id"] == ACCOUNT
+
+
+@pytest.mark.parametrize("account_id", [
+    f"{ACCOUNT}\n2026-11-28 00:00:00 - INFO - forged line",
+    "9000 00002",
+    "abc",
+    "-1",
+    "\u0669\u0660",  # Arabic-Indic digits: str.isdigit() accepts them, the EHR wouldn't
+    "1" * 20,
+])
+def test_an_account_id_that_isnt_an_appgroup_id_is_refused(monkeypatch, caplog, account_id) -> None:
+    _fake_headers(monkeypatch, {
+        "authorization": f"Bearer {MINTED}",
+        "x-account-id": account_id,
+    })
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(ToolError):
+        resolve_auth("findPatients")
+
+    assert "forged line" not in caplog.text
+    assert account_id not in caplog.text
+
+
+def test_a_chis_client_needs_the_callers_token() -> None:
+    with pytest.raises(ValueError):
+        CharmHealthAPIClient(base_url="https://ehr.test", account_id=ACCOUNT,
+                             refresh_token="a-refresh-token")
 
 
 def test_a_chis_caller_reads_none_of_the_zoho_fields(monkeypatch) -> None:

@@ -98,6 +98,9 @@ class AuthContext:
 
 _SAFE_JTI = re.compile(r"[A-Za-z0-9._:-]{1,128}")
 
+# A practice's AppGroup id: a bigint in CHIS (APPGROUP_ID bigint), so ASCII digits only.
+_ACCOUNT_ID = re.compile(r"[0-9]{1,19}")
+
 
 def token_id(token: str | None) -> str:
     """The token's ``jti`` claim, for log lines, or ``-``.
@@ -163,6 +166,14 @@ def resolve_auth(tool_name: str) -> AuthContext:
     if bearer and account_id:
         # A CHIS caller: the token goes to the EHR as it came. None of the Zoho
         # fields apply, so none are read.
+        if not _ACCOUNT_ID.fullmatch(account_id):
+            # Header input, logged below and sent to the EHR as X-ACCOUNT-ID: refuse
+            # anything but an AppGroup id, so it can't add log lines or reach the EHR
+            # malformed. Refused rather than ignored, since ignoring it would send a
+            # CHIS token down the Zoho path. The value itself is not logged.
+            logger.warning("%s refused: x-account-id is not an AppGroup id (%d characters)",
+                           tool_name, len(account_id))
+            raise ToolError("x-account-id must be the practice's numeric AppGroup id")
         logger.info("%s using a CHIS bearer token jti=%s account=%s",
                     tool_name, token_id(bearer), account_id)
         return AuthContext(

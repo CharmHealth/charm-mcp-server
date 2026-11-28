@@ -76,6 +76,10 @@ class CharmHealthAPIClient:
                 "refresh_token (server-scoped)"
             )
         if self.chis:
+            # A CHIS client sends only the caller's token. Without one it would send
+            # "Bearer None", since the refresh token below is dropped.
+            if not access_token:
+                raise ValueError("A CHIS client (account_id) needs the caller's access_token")
             # Nothing Zoho applies: no client id, no refresh, no shared token cache.
             self.refresh_token = None
             self._token_jti = token_id(access_token)
