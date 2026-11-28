@@ -63,7 +63,6 @@ _API_PATH = "/api/ehr/v1"
 _CHIS_SESSION = re.compile(r"[0-9a-f]{64}")
 # An RFC 6265 cookie name (an RFC 7230 token).
 _COOKIE_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
-_ACCOUNT_ID = re.compile(r"[0-9]+")
 
 
 def server_credentials_allowed() -> bool:
