@@ -15,6 +15,7 @@ from api import CharmHealthAPIClient
 from common.utils import build_params_from_locals, strip_empty_values
 from common.filtering import filter_items
 from common.field_validation import check_icd10, decode_boolean_status
+from common.update_merge import log_merge, merge_update
 import logging
 import re
 from telemetry import telemetry, with_tool_metrics
@@ -1105,6 +1106,42 @@ async def managePatientAllergies(
                 "guidance": f"Allergy {action} failed. This is critical safety information - ensure allergies are properly documented before any prescribing."
             }
 
+_DIAGNOSIS_ID_KEYS = ("patient_diagnosis_id", "diagnosis_map_id", "record_id", "id")
+
+
+def _find_diagnosis(response: Any, record_id: str) -> Optional[Dict[str, Any]]:
+    """Pick the diagnosis out of `GET /patients/{id}/diagnoses/{record_id}`.
+
+    The read is for one record, but it answers with a list, like the add and
+    update responses. Match on the record id when the item carries one; accept a
+    lone item that carries no id key at all.
+    """
+    if not isinstance(response, dict):
+        return None
+    items = response.get("patient_diagnoses") or response.get("diagnoses") or []
+    items = [d for d in items if isinstance(d, dict)]
+    for d in items:
+        if any(str(d.get(k)) == str(record_id) for k in _DIAGNOSIS_ID_KEYS if d.get(k) is not None):
+            return d
+    if len(items) == 1 and not any(items[0].get(k) is not None for k in _DIAGNOSIS_ID_KEYS):
+        return items[0]
+    return None
+
+
+def _diagnosis_carry_over(dx: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields a diagnosis update must send again so they aren't erased.
+
+    `PatientsBeanImpl.updateDiagnosis` sets COMMENTS and STATUS on every
+    update, so both are carried over. It only sets FROM_DATE and TO_DATE when
+    they're sent, so those are left out: the EHR keeps them, and sending back
+    the read's copy could change their format.
+    """
+    return {
+        "status": dx.get("status") or dx.get("diagnosis_status"),
+        "comments": dx.get("comments"),
+    }
+
+
 @clinical_data_mcp.tool(app=True)
 @with_tool_metrics()
 async def managePatientDiagnoses(
@@ -1143,7 +1180,7 @@ async def managePatientDiagnoses(
     Actions:
     - "add": Add new diagnosis (requires diagnosis_name, diagnosis_code, code_type)
     - "list": Show all patient diagnoses (optionally filter by status, code type, and/or date range)
-    - "update": Modify existing diagnosis (requires record_id + fields to change)
+    - "update": Modify existing diagnosis (requires record_id + only the fields to change: diagnosis_status, comments, from_date, to_date). Fields you don't pass keep their current values. A field can't be cleared through this tool.
     - "delete": Remove diagnosis (requires record_id). Ask the user if they are sure they want to delete the diagnosis before proceeding.
     
     Code types: "ICD10", "SNOMED"
@@ -1282,16 +1319,31 @@ async def managePatientDiagnoses(
                             "guidance": "Use action='list' to find the diagnosis record_id first."
                         }
                     
-                    update_data = {}
-                    if diagnosis_status:
-                        update_data["status"] = diagnosis_status
-                    if comments:
-                        update_data["comments"] = comments
-                    if from_date:
-                        update_data["from_date"] = from_date
-                    if to_date:
-                        update_data["to_date"] = to_date
-                    
+                    # The EHR writes status and comments on every update, sent or
+                    # not, so an update that leaves one out erases it (CH-2274).
+                    # Read the diagnosis and carry those two over.
+                    current_resp = await client.get(f"/patients/{patient_id}/diagnoses/{record_id}")
+                    if isinstance(current_resp, dict) and current_resp.get("error"):
+                        return {
+                            "error": f"Could not read diagnosis {record_id} before updating it; nothing was changed.",
+                            "guidance": "Use action='list' to verify the record_id exists for this patient.",
+                        }
+                    current_dx = _find_diagnosis(current_resp, record_id)
+                    if current_dx is None:
+                        return {
+                            "error": f"Diagnosis record {record_id} not found; nothing was changed.",
+                            "guidance": "Use action='list' to verify the record_id exists for this patient.",
+                        }
+
+                    changes = {
+                        "status": diagnosis_status or None,
+                        "comments": comments or None,
+                        "from_date": from_date or None,
+                        "to_date": to_date or None,
+                    }
+                    update_data, carried = merge_update(_diagnosis_carry_over(current_dx), changes)
+                    log_merge(logger, "managePatientDiagnoses", record_id, changes, carried)
+
                     response = await client.put(f"/patients/{patient_id}/diagnoses/{record_id}", data=update_data)
                     if response.get("patient_diagnoses"):
                         status_msg = f" Status updated to '{diagnosis_status}'." if diagnosis_status else ""

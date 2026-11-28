@@ -1,0 +1,296 @@
+"""Updates keep the fields they don't send (CH-2274).
+
+The EHR treats some updates as "replace the whole record": a field the request
+leaves out is stored as empty. These tests fake the EHR and check that each
+affected tool reads the record first and sends back the fields the caller left
+out, and that a record it can't read is never written.
+"""
+
+from __future__ import annotations
+
+import pytest
+from fastmcp.exceptions import ToolError
+
+from common.update_merge import merge_update
+from tools import clinical_data
+
+
+class _FakeEHR:
+    """Canned replies keyed by endpoint, recording every call in order."""
+
+    def __init__(self, get=None, put=None):
+        self._get = get or {}
+        self._put = put or {}
+        self.calls: list[tuple[str, str, object]] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def get(self, endpoint, params=None):
+        self.calls.append(("GET", endpoint, params))
+        reply = self._get.get(endpoint, {})
+        return reply(params) if callable(reply) else reply
+
+    async def put(self, endpoint, data=None, params=None):
+        self.calls.append(("PUT", endpoint, data))
+        return self._put.get(endpoint, {})
+
+    def puts(self):
+        return [c for c in self.calls if c[0] == "PUT"]
+
+
+def _patch(monkeypatch, module, fake) -> None:
+    monkeypatch.setattr(module, "CharmHealthAPIClient", lambda **kwargs: fake)
+
+
+# --- the shared overlay -------------------------------------------------------
+
+def test_merge_caller_wins_and_unsent_fields_are_carried():
+    body, carried = merge_update(
+        {"status": "Active", "comments": "on lisinopril"},
+        {"status": "Resolved", "comments": None},
+    )
+    assert body == {"status": "Resolved", "comments": "on lisinopril"}
+    assert carried == ["comments"]
+
+
+def test_merge_never_sends_unknown_values():
+    body, carried = merge_update({"status": None, "comments": "x"}, {"from_date": None})
+    assert body == {"comments": "x"}
+    assert carried == ["comments"]
+
+
+# --- diagnoses ----------------------------------------------------------------
+
+DX_PATH = "/patients/p1/diagnoses/d1"
+
+
+def _dx_reply(**fields):
+    return {"patient_diagnoses": [{"patient_diagnosis_id": "d1", "diagnosis_name": "Hypertension", **fields}]}
+
+
+async def test_diagnosis_status_only_update_keeps_comments(monkeypatch):
+    """Ticket test case 1, and the guardrail card's Mark Resolved button: it
+    sends only patient_id, record_id, diagnosis_name and diagnosis_status."""
+    fake = _FakeEHR(
+        get={DX_PATH: _dx_reply(status="Active", comments="Follow up in 3 months")},
+        put={DX_PATH: _dx_reply(status="Resolved", comments="Follow up in 3 months")},
+    )
+    _patch(monkeypatch, clinical_data, fake)
+
+    result = await clinical_data.managePatientDiagnoses(
+        action="update", patient_id="p1", record_id="d1",
+        diagnosis_name="Hypertension", diagnosis_status="Resolved",
+    )
+
+    assert [c[0] for c in fake.calls] == ["GET", "PUT"]
+    assert fake.puts()[0][2] == {"status": "Resolved", "comments": "Follow up in 3 months"}
+    assert "error" not in result
+
+
+async def test_diagnosis_comments_only_update_keeps_status(monkeypatch):
+    fake = _FakeEHR(
+        get={DX_PATH: _dx_reply(status="Inactive", comments="old")},
+        put={DX_PATH: _dx_reply()},
+    )
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDiagnoses(
+        action="update", patient_id="p1", record_id="d1", comments="new note",
+    )
+
+    assert fake.puts()[0][2] == {"status": "Inactive", "comments": "new note"}
+
+
+async def test_diagnosis_dates_are_not_carried_over(monkeypatch):
+    """The EHR keeps from_date and to_date when they aren't sent, so the
+    read's copy (in whatever format the read uses) isn't sent back."""
+    fake = _FakeEHR(
+        get={DX_PATH: _dx_reply(status="Active", comments="c", from_date="1700000000000")},
+        put={DX_PATH: _dx_reply()},
+    )
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDiagnoses(
+        action="update", patient_id="p1", record_id="d1", diagnosis_status="Resolved",
+    )
+
+    assert "from_date" not in fake.puts()[0][2]
+
+
+async def test_diagnosis_status_key_variant_is_read(monkeypatch):
+    fake = _FakeEHR(
+        get={DX_PATH: _dx_reply(diagnosis_status="Active", comments=None)},
+        put={DX_PATH: _dx_reply()},
+    )
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDiagnoses(
+        action="update", patient_id="p1", record_id="d1", comments="note",
+    )
+
+    assert fake.puts()[0][2] == {"status": "Active", "comments": "note"}
+
+
+@pytest.mark.parametrize("reply", [
+    {"error": "HTTP 404: not found"},
+    {"patient_diagnoses": []},
+    {"patient_diagnoses": [{"patient_diagnosis_id": "other", "status": "Active"}]},
+])
+async def test_diagnosis_not_found_sends_no_write(monkeypatch, reply):
+    """Ticket test case 5."""
+    fake = _FakeEHR(get={DX_PATH: reply})
+    _patch(monkeypatch, clinical_data, fake)
+
+    with pytest.raises(ToolError, match="nothing was changed"):
+        await clinical_data.managePatientDiagnoses(
+            action="update", patient_id="p1", record_id="d1", diagnosis_status="Resolved",
+        )
+
+    assert fake.puts() == []
+
+
+# --- tasks --------------------------------------------------------------------
+
+from tools import task_management  # noqa: E402
+
+
+def _task(**overrides):
+    t = {
+        "task_id": "t1",
+        "task": "Call patient about labs",
+        "priority": "1",
+        "status": "Pending",
+        "comments": "Prefers mornings",
+        "due_date": "2026-12-01",
+        "owner": {"member_id": "m7", "full_name": "Dr. Smith"},
+        "tasklist": {"tasklist_id": "L3", "tasklist": "Follow-ups"},
+        "patient": {"patient_id": "p9", "full_name": "Antoine Lockman"},
+        "reminders": [
+            {"reminder_option_id": 1, "reminder_option": "On Due Date"},
+            {"reminder_option_id": 2, "reminder_option": "3 Days Before"},
+        ],
+    }
+    t.update(overrides)
+    return t
+
+
+def _task_lists(by_view, has_more=None):
+    """A /tasks reply per (view, page). by_view maps view -> list of pages."""
+    has_more = has_more or {}
+
+    def reply(params):
+        pages = by_view.get(params["view"], [[]])
+        idx = params["page"] - 1
+        tasks = pages[idx] if idx < len(pages) else []
+        more = idx + 1 < len(pages)
+        return {"tasks": tasks, "page_context": {"page": str(params["page"]), "has_more_page": str(more).lower()}}
+
+    return reply
+
+
+def _task_fake(by_view):
+    return _FakeEHR(
+        get={"/tasks": _task_lists(by_view)},
+        put={"/tasks/t1": {"output_string": {"message": "Success: Task has been updated successfully."}}},
+    )
+
+
+async def test_task_text_edit_keeps_patient_link_comments_and_reminders(monkeypatch):
+    """Ticket test case 4."""
+    fake = _task_fake({"All": [[_task()]]})
+    _patch(monkeypatch, task_management, fake)
+
+    result = await task_management.manageTasks(action="update", task_id="t1", task="Call patient about A1c")
+
+    assert fake.puts()[0][2] == {
+        "task": "Call patient about A1c",
+        "owner_id": "m7",
+        "priority": "1",
+        "status": "Pending",
+        "comments": "Prefers mornings",
+        "tasklist_id": "L3",
+        "patient_id": "p9",
+        "due_date": "2026-12-01",
+        "reminder_options": "On Due Date,3 Days Before",
+    }
+    assert result["guidance"] == "Task t1 updated successfully."
+
+
+async def test_task_found_on_a_later_page(monkeypatch):
+    other = _task(task_id="t0")
+    fake = _task_fake({"All": [[other], [other, _task()]]})
+    _patch(monkeypatch, task_management, fake)
+
+    await task_management.manageTasks(action="update", task_id="t1", status="Completed")
+
+    assert fake.puts()[0][2]["status"] == "Completed"
+    assert [c[2]["page"] for c in fake.calls if c[0] == "GET"] == [1, 2]
+
+
+async def test_task_found_only_in_assigned_to_me(monkeypatch):
+    """Without TASKS_ALL:READ, 'All' hides a task someone else assigned to
+    you, though you may still update it."""
+    fake = _task_fake({"All": [[]], "AssignedToMe": [[_task()]]})
+    _patch(monkeypatch, task_management, fake)
+
+    await task_management.manageTasks(action="update", task_id="t1", priority="2")
+
+    assert fake.puts()[0][2]["patient_id"] == "p9"
+    assert [c[2]["view"] for c in fake.calls if c[0] == "GET"] == ["All", "AssignedToMe"]
+
+
+async def test_task_not_found_sends_no_write(monkeypatch):
+    """Ticket test case 5."""
+    fake = _task_fake({})
+    _patch(monkeypatch, task_management, fake)
+
+    with pytest.raises(ToolError, match="nothing was changed"):
+        await task_management.manageTasks(action="update", task_id="t1", task="x")
+
+    assert fake.puts() == []
+    assert [c[2]["view"] for c in fake.calls if c[0] == "GET"] == ["All", "AssignedToMe", "AssignedByMe"]
+
+
+async def test_task_new_list_name_is_not_overridden_by_carried_list_id(monkeypatch):
+    fake = _task_fake({"All": [[_task()]]})
+    _patch(monkeypatch, task_management, fake)
+
+    await task_management.manageTasks(action="update", task_id="t1", tasklist="Urgent")
+
+    sent = fake.puts()[0][2]
+    assert sent["tasklist"] == "Urgent"
+    assert "tasklist_id" not in sent
+
+
+async def test_task_explicit_empty_comments_still_clears(monkeypatch):
+    fake = _task_fake({"All": [[_task()]]})
+    _patch(monkeypatch, task_management, fake)
+
+    await task_management.manageTasks(action="update", task_id="t1", comments="")
+
+    assert fake.puts()[0][2]["comments"] == ""
+
+
+async def test_task_unreadable_due_date_drops_reminders_and_says_so(monkeypatch):
+    fake = _task_fake({"All": [[_task(due_date=1764547200000)]]})
+    _patch(monkeypatch, task_management, fake)
+
+    result = await task_management.manageTasks(action="update", task_id="t1", task="x")
+
+    sent = fake.puts()[0][2]
+    assert "due_date" not in sent and "reminder_options" not in sent
+    assert "reminders were removed" in result["guidance"]
+
+
+async def test_task_new_reminders_without_any_due_date_send_no_write(monkeypatch):
+    fake = _task_fake({"All": [[_task(due_date=None, reminders=[])]]})
+    _patch(monkeypatch, task_management, fake)
+
+    with pytest.raises(ToolError, match="nothing was changed"):
+        await task_management.manageTasks(action="update", task_id="t1", reminder_options="On Due Date")
+
+    assert fake.puts() == []

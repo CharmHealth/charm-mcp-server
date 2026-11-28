@@ -32,7 +32,7 @@ from mcp.shared.exceptions import MCPError
 import mcp_server
 
 from api.api_client import CharmHealthAPIClient
-from tools import clinical_data, core_tools
+from tools import clinical_data, core_tools, task_management
 
 PATIENT_NAME = "Zebulon Quixmarker"
 DIAGNOSIS_NOTE = "marker-note-7f3a"
@@ -113,6 +113,30 @@ async def test_diagnosis_add(monkeypatch, caplog):
     _assert_no_markers(caplog, DIAGNOSIS_NOTE, "Hypertension", SECRET_TOKEN)
 
 
+async def test_diagnosis_update_merge(monkeypatch, caplog):
+    """The update reads the diagnosis and carries its comments over (CH-2274).
+    The merge logs field names; the carried comments must not appear."""
+
+    def handler(request):
+        if (resp := _token_ok(request)) is not None:
+            return resp
+        return httpx.Response(200, json={"patient_diagnoses": [
+            {"patient_diagnosis_id": "200000000000000001", "diagnosis_name": "Hypertension",
+             "status": "Active", "comments": DIAGNOSIS_NOTE}
+        ]})
+
+    _install_transport(monkeypatch, handler)
+    caplog.set_level(logging.INFO)
+
+    await clinical_data.managePatientDiagnoses(
+        action="update", patient_id="100000000000000001",
+        record_id="200000000000000001", diagnosis_status="Resolved",
+    )
+
+    assert any("carried over ['comments']" in r.getMessage() for r in caplog.records)
+    _assert_no_markers(caplog, DIAGNOSIS_NOTE, "Hypertension", SECRET_TOKEN)
+
+
 async def test_ehr_error_reply(monkeypatch, caplog):
     """An error reply can echo the record it rejected. The caller gets that
     text; the log must not."""
@@ -174,3 +198,29 @@ def test_middleware_filter_keeps_the_type_and_fails_closed(caplog, logger_name, 
     logging.getLogger(logger_name).error(message)
 
     assert caplog.records[-1].getMessage() == expected
+
+
+async def test_task_update_merge(monkeypatch, caplog):
+    """The update finds the task in the list and carries its fields over
+    (CH-2274). The log names fields; the carried values must not appear."""
+    task_note = "marker-task-note-41bd"
+
+    def handler(request):
+        if (resp := _token_ok(request)) is not None:
+            return resp
+        if request.method == "GET":
+            return httpx.Response(200, json={"tasks": [{
+                "task_id": "300000000000000001", "task": "Call about labs", "priority": "1",
+                "status": "Pending", "comments": task_note,
+                "owner": {"member_id": "400000000000000001"},
+                "patient": {"patient_id": "100000000000000001", "full_name": PATIENT_NAME},
+            }], "page_context": {"has_more_page": "false"}})
+        return httpx.Response(200, json={"output_string": {"message": "Success: Task has been updated successfully."}})
+
+    _install_transport(monkeypatch, handler)
+    caplog.set_level(logging.INFO)
+
+    await task_management.manageTasks(action="update", task_id="300000000000000001", status="Completed")
+
+    assert any("carried over" in r.getMessage() for r in caplog.records)
+    _assert_no_markers(caplog, task_note, PATIENT_NAME, "Call about labs", SECRET_TOKEN)
