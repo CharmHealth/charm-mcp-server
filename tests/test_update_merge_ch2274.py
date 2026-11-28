@@ -371,3 +371,126 @@ async def test_procedure_not_found_sends_no_write(monkeypatch, reply):
         )
 
     assert fake.posts() == []
+
+
+# --- supplements and the drug tool's status default ---------------------------
+
+SX_ONE = "/patients/p1/supplements/s1"
+SX_LIST = "/patients/p1/supplements"
+
+
+def _supplement(**overrides):
+    s = {
+        "patient_supplement_id": "s1", "supplement_name": "Vitamin D3", "strength": "1000 IU",
+        "dosage_form": "Capsule", "dosage": "1", "dosage_unit": "capsule", "frequency": "Once daily",
+        "route": "Oral", "status": "true", "comments": "Take with food", "refills": "2",
+        "dispense_quantity": "30", "start_date": "2026-01-05", "encounter_id": "e5",
+    }
+    s.update(overrides)
+    return s
+
+
+_SX_EXPECTED_CARRIED = {
+    "supplement_name": "Vitamin D3", "strength": "1000 IU", "dose_form": "Capsule",
+    "dosage_unit": "capsule", "frequency": "Once daily", "route": "Oral",
+    "comments": "Take with food", "refills": 2, "quantity": 30,
+}
+
+
+async def test_supplement_dose_only_update_keeps_other_fields(monkeypatch):
+    """Ticket test case 2, first half."""
+    fake = _FakeEHR(get={SX_ONE: {"patient_supplements": [_supplement()]}})
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="update", patient_id="p1", substance_type="supplement", record_id="s1", dosage="2",
+    )
+
+    sent = fake.puts()[0][2]
+    assert sent == {**_SX_EXPECTED_CARRIED, "dosage": "2", "status": "Active"}
+    # Left to the EHR, which keeps them; encounter_id would reset the start date.
+    assert "start_date" not in sent and "encounter_id" not in sent
+
+
+async def test_supplement_discontinue_changes_only_status(monkeypatch):
+    """Ticket test case 2, second half."""
+    fake = _FakeEHR(get={SX_ONE: {"patient_supplements": [_supplement()]}})
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="discontinue", patient_id="p1", substance_type="supplement", record_id="s1",
+    )
+
+    assert fake.puts()[0][2] == {**_SX_EXPECTED_CARRIED, "dosage": "1", "status": "Inactive"}
+
+
+async def test_supplement_update_without_status_keeps_it_inactive(monkeypatch):
+    """Before CH-2274 the status parameter defaulted to "active", so any
+    supplement update reactivated a discontinued supplement."""
+    fake = _FakeEHR(get={SX_ONE: {"patient_supplements": [_supplement(status="false")]}})
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="update", patient_id="p1", substance_type="supplement", record_id="s1", comments="new",
+    )
+
+    assert fake.puts()[0][2]["status"] == "Inactive"
+
+
+async def test_supplement_read_falls_back_to_the_list(monkeypatch):
+    fake = _FakeEHR(get={SX_ONE: {"error": "HTTP 404"}, SX_LIST: {"supplements": [_supplement()]}})
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="update", patient_id="p1", substance_type="supplement", record_id="s1", dosage="3",
+    )
+
+    assert fake.puts()[0][2]["comments"] == "Take with food"
+
+
+@pytest.mark.parametrize("action", ["update", "discontinue"])
+async def test_supplement_not_found_sends_no_write(monkeypatch, action):
+    fake = _FakeEHR(get={SX_ONE: {"patient_supplements": []}, SX_LIST: {"supplements": []}})
+    _patch(monkeypatch, clinical_data, fake)
+
+    with pytest.raises(ToolError, match="nothing was changed"):
+        await clinical_data.managePatientDrugs(
+            action=action, patient_id="p1", substance_type="supplement", record_id="s1", dosage="2",
+        )
+
+    assert fake.puts() == []
+
+
+async def test_medication_update_without_status_keeps_it_inactive(monkeypatch):
+    """The same default made every medication update send is_active=True."""
+    fake = _FakeEHR(get={"/patients/p1/medications": {"medications": [
+        {"patient_medication_id": "m1", "is_active": False, "directions": "Take 1 daily", "dispense": "30"},
+    ]}})
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="update", patient_id="p1", substance_type="medication", record_id="m1",
+        directions="Take 2 daily",
+    )
+
+    assert fake.puts()[0][2]["is_active"] is False
+
+
+class _FakePostEHR(_FakeEHR):
+    async def post(self, endpoint, data=None, params=None):
+        self.calls.append(("POST", endpoint, data))
+        return {"medications": [{"id": "m1"}]}
+
+
+@pytest.mark.parametrize("status,expected", [(None, True), ("active", True), ("inactive", False)])
+async def test_medication_add_without_status_is_still_active(monkeypatch, status, expected):
+    fake = _FakePostEHR()
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="add", patient_id="p1", substance_type="medication", check_allergies=False,
+        drug_name="Lisinopril 10mg", directions="Take 1 tablet by mouth once daily", status=status,
+    )
+
+    posted = [c for c in fake.calls if c[0] == "POST"][0][2]
+    assert posted[0]["is_active"] is expected
