@@ -880,10 +880,15 @@ async def managePatientDrugs(
                             "end_date": end_date.isoformat() if end_date else None,
                         }
                         update_data, carried = merge_update(_supplement_carry_over(current_supp), changes)
-                        if not update_data.get("supplement_name"):
+                        # The EHR sets a supplement with no status to Active,
+                        # so an unreadable status would reactivate it.
+                        # Named by the tool's own parameters.
+                        missing = [arg for field, arg in (("supplement_name", "drug_name"), ("status", "status"))
+                                   if not update_data.get(field)]
+                        if missing:
                             return {
-                                "error": f"Supplement {record_id} has no current name, and the call didn't pass drug_name; nothing was changed.",
-                                "guidance": "Pass drug_name explicitly.",
+                                "error": f"Supplement {record_id} has no current value for {', '.join(missing)}, and the call didn't pass one; nothing was changed.",
+                                "guidance": f"Pass {', '.join(missing)} explicitly.",
                             }
                         log_merge(logger, "managePatientDrugs", record_id, changes, carried)
 
@@ -1431,6 +1436,11 @@ async def managePatientDiagnoses(
                         "to_date": to_date or None,
                     }
                     update_data, carried = merge_update(_diagnosis_carry_over(current_dx), changes)
+                    if not update_data.get("status"):
+                        return {
+                            "error": f"Diagnosis {record_id} has no current value for status, and the call didn't pass one; nothing was changed.",
+                            "guidance": "Pass diagnosis_status explicitly.",
+                        }
                     log_merge(logger, "managePatientDiagnoses", record_id, changes, carried)
 
                     response = await client.put(f"/patients/{patient_id}/diagnoses/{record_id}", data=update_data)

@@ -271,6 +271,28 @@ async def managePatientBilling(
 _VALID_PLACE_OF_SERVICE = {str(n).zfill(2) for n in range(1, 63)} | {"65", "71", "72", "81", "99"}
 
 
+def _parse_diagnosis_ids(text: str) -> List[str]:
+    """Diagnosis ids from a JSON array string or a comma-separated string.
+
+    Used for the caller's `related_diagnosis_ids` and for the same field in
+    the procedures read, so a comma-separated value from either isn't lost.
+    A Python-repr list ("['d1', 'd2']") isn't valid JSON because of its single
+    quotes, so the outer brackets and quote characters are stripped before the
+    comma-split. Otherwise it would turn into mangled entries like "['d1'"
+    (PR #22 review, Vibhu, 2026-10-06).
+    """
+    try:
+        decoded = json.loads(text)
+    except json.JSONDecodeError:
+        decoded = None
+    if isinstance(decoded, list):
+        return decoded
+    stripped = text.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        stripped = stripped[1:-1]
+    return [d.strip().strip("'\"") for d in stripped.split(",") if d.strip().strip("'\"")]
+
+
 def _procedure_carry_over(p: Dict[str, Any]) -> Dict[str, Any]:
     """Map a procedure from the encounter's procedure list to the update's fields.
 
@@ -289,11 +311,7 @@ def _procedure_carry_over(p: Dict[str, Any]) -> Dict[str, Any]:
         return str(v) if v is not None and str(v).strip() else None
 
     dx_ids = p.get("related_diagnosis_ids")
-    if isinstance(dx_ids, str):
-        try:
-            dx_ids = json.loads(dx_ids)
-        except json.JSONDecodeError:
-            dx_ids = None
+    dx_ids = _parse_diagnosis_ids(dx_ids) if isinstance(dx_ids, str) else dx_ids
     dx_ids = [str(d) for d in dx_ids if str(d).strip()] if isinstance(dx_ids, list) else []
 
     return {
@@ -307,7 +325,7 @@ def _procedure_carry_over(p: Dict[str, Any]) -> Dict[str, Any]:
         "place_of_service": text("place_of_service"),
         "claim_comments": text("claim_comments"),
         "related_diagnosis_ids": dx_ids or None,
-        "is_cpt_level_dx_ordering_available": True if p.get("is_cpt_level_dx_ordering_available") in (True, "true") else None,
+        "is_cpt_level_dx_ordering_available": True if str(p.get("is_cpt_level_dx_ordering_available")).strip().casefold() in {"true", "1"} else None,
     }
 
 
@@ -436,25 +454,7 @@ async def manageEncounterProcedures(
                     # the protocol layer before this code ever runs — same pitfall
                     # as create_template's `questions` (see CLAUDE.md).
                     if isinstance(related_diagnosis_ids, str):
-                        try:
-                            decoded = json.loads(related_diagnosis_ids)
-                        except json.JSONDecodeError:
-                            decoded = None
-                        if isinstance(decoded, list):
-                            related_diagnosis_ids = decoded
-                        else:
-                            # Tolerate a Python-repr list ("['d1', 'd2']") that isn't
-                            # valid JSON because of its single quotes — strip the outer
-                            # brackets and any quote characters before the plain
-                            # comma-split, so this doesn't degrade into mangled entries
-                            # like "['d1'" (PR #22 review, Vibhu, 2026-10-06).
-                            stripped = related_diagnosis_ids.strip()
-                            if stripped.startswith("[") and stripped.endswith("]"):
-                                stripped = stripped[1:-1]
-                            related_diagnosis_ids = [
-                                d.strip().strip("'\"") for d in stripped.split(",")
-                                if d.strip().strip("'\"")
-                            ]
+                        related_diagnosis_ids = _parse_diagnosis_ids(related_diagnosis_ids)
                     elif related_diagnosis_ids is not None and not isinstance(related_diagnosis_ids, list):
                         return {
                             "error": "related_diagnosis_ids must be a comma-separated string or an array of diagnosis IDs",
