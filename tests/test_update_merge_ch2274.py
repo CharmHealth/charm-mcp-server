@@ -153,6 +153,32 @@ async def test_diagnosis_not_found_sends_no_write(monkeypatch, reply):
     assert fake.puts() == []
 
 
+@pytest.mark.parametrize("stored", [{}, {"status": ""}, {"status": None, "diagnosis_status": ""}])
+async def test_diagnosis_without_a_readable_status_sends_no_write(monkeypatch, stored):
+    """The EHR writes status on every update, so sending none would blank it
+    (PR #44 review). A comments-only update on such a record is refused."""
+    fake = _FakeEHR(get={DX_PATH: _dx_reply(comments="old", **stored)})
+    _patch(monkeypatch, clinical_data, fake)
+
+    with pytest.raises(ToolError, match="no current value for status"):
+        await clinical_data.managePatientDiagnoses(
+            action="update", patient_id="p1", record_id="d1", comments="new note",
+        )
+
+    assert fake.puts() == []
+
+
+async def test_diagnosis_without_a_readable_status_takes_the_callers(monkeypatch):
+    fake = _FakeEHR(get={DX_PATH: _dx_reply(comments="old")}, put={DX_PATH: _dx_reply()})
+    _patch(monkeypatch, clinical_data, fake)
+
+    await clinical_data.managePatientDiagnoses(
+        action="update", patient_id="p1", record_id="d1", diagnosis_status="Resolved",
+    )
+
+    assert fake.puts()[0][2] == {"status": "Resolved", "comments": "old"}
+
+
 # --- tasks --------------------------------------------------------------------
 
 from tools import task_management  # noqa: E402
@@ -392,6 +418,49 @@ async def test_procedure_not_found_sends_no_write(monkeypatch, reply):
     assert fake.posts() == []
 
 
+@pytest.mark.parametrize("stored", ["dx1,dx2", " dx1 , dx2 ", '["dx1", "dx2"]', "['dx1', 'dx2']"])
+async def test_procedure_diagnosis_links_read_as_text_are_kept(monkeypatch, stored):
+    """The EHR deletes every diagnosis link an update doesn't send, so a
+    comma-separated value in the read must still be carried (PR #44 review)."""
+    fake = _FakeBillingEHR(get={PROC_PATH: _procedures(related_diagnosis_ids=stored)})
+    _patch(monkeypatch, billing, fake)
+
+    await billing.manageEncounterProcedures(
+        action="update", patient_id="p1", encounter_id="e1",
+        consultation_cpt_map_id="cpt1", item_charge=175.0,
+    )
+
+    assert fake.posts()[0][2]["procedures"][0]["related_diagnosis_ids"] == ["dx1", "dx2"]
+
+
+async def test_procedure_single_diagnosis_link_read_as_text_is_kept(monkeypatch):
+    fake = _FakeBillingEHR(get={PROC_PATH: _procedures(related_diagnosis_ids="123")})
+    _patch(monkeypatch, billing, fake)
+
+    await billing.manageEncounterProcedures(
+        action="update", patient_id="p1", encounter_id="e1",
+        consultation_cpt_map_id="cpt1", item_charge=175.0,
+    )
+
+    assert fake.posts()[0][2]["procedures"][0]["related_diagnosis_ids"] == ["123"]
+
+
+@pytest.mark.parametrize("stored, expected", [
+    (True, True), ("true", True), ("True", True), (1, True), ("1", True),
+    (False, None), ("false", None), (0, None), (None, None),
+])
+async def test_procedure_dx_ordering_flag_read_forms(monkeypatch, stored, expected):
+    fake = _FakeBillingEHR(get={PROC_PATH: _procedures(is_cpt_level_dx_ordering_available=stored)})
+    _patch(monkeypatch, billing, fake)
+
+    await billing.manageEncounterProcedures(
+        action="update", patient_id="p1", encounter_id="e1",
+        consultation_cpt_map_id="cpt1", item_charge=175.0,
+    )
+
+    assert fake.posts()[0][2]["procedures"][0].get("is_cpt_level_dx_ordering_available") is expected
+
+
 # --- supplements and the drug tool's status default ---------------------------
 
 SX_ONE = "/patients/p1/supplements/s1"
@@ -454,6 +523,21 @@ async def test_supplement_update_without_status_keeps_it_inactive(monkeypatch):
     )
 
     assert fake.puts()[0][2]["status"] == "Inactive"
+
+
+@pytest.mark.parametrize("stored", ["", None, "Discontinued"])
+async def test_supplement_update_without_a_readable_status_sends_no_write(monkeypatch, stored):
+    """The EHR sets a supplement sent with no status to Active, so an
+    unreadable status would reactivate it (PR #44 review)."""
+    fake = _FakeEHR(get={SX_ONE: {"patient_supplements": [_supplement(status=stored)]}})
+    _patch(monkeypatch, clinical_data, fake)
+
+    with pytest.raises(ToolError, match="no current value for status"):
+        await clinical_data.managePatientDrugs(
+            action="update", patient_id="p1", substance_type="supplement", record_id="s1", comments="new",
+        )
+
+    assert fake.puts() == []
 
 
 async def test_supplement_read_falls_back_to_the_list(monkeypatch):
