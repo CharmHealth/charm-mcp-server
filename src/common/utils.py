@@ -1,3 +1,4 @@
+import re
 from typing import Dict, Any, List, Optional
 from datetime import date, time
 
@@ -57,3 +58,44 @@ def strip_empty_values(data: Any, preserve_empty_lists: bool = True) -> Any:
     elif isinstance(data, list):
         return [strip_empty_values(item, preserve_empty_lists) for item in data]
     return data
+
+
+def get_error_response(
+    resp: Dict[str, Any],
+    resource_label: str,
+    record_id: str,
+    verify_guidance: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Surface a failed lookup GET instead of letting it masquerade as "record not found".
+
+    api_client.py's _make_request() never raises on a failed GET -- it returns
+    {"error": "..."} as the whole response body, same shape as a success. A caller
+    that does current_resp.get("<resource>", []) then can't tell a transient 500
+    apart from a genuinely empty/non-matching list; both collapse to [].
+
+    Call this right after the GET, before doing that list lookup. Returns an error
+    dict to return immediately when the GET itself failed; returns None when the GET
+    succeeded, so the caller proceeds to its own not-found check against the real list.
+    """
+    if "error" not in resp:
+        return None
+
+    reason = str(resp["error"])[:200]  # the backend's own message -- can be long
+
+    # A 4xx other than 429 fails the same way on retry: it's a wrong id or a
+    # missing parameter, not a transient condition. Only a 5xx, a 429, or a
+    # network error is worth retrying.
+    match = re.match(r"HTTP (\d{3})", reason)
+    status = int(match.group(1)) if match else None
+    if status is not None and 400 <= status < 500 and status != 429:
+        advice = verify_guidance or (
+            f"The lookup was rejected, so retrying won't help. Verify the {resource_label} record_id with action='list'."
+        )
+    else:
+        advice = "This is likely temporary. Retry; don't treat this as a bad record_id."
+
+    return {
+        "error": f"Could not verify {resource_label} {record_id}: {reason}",
+        "guidance": advice,
+    }
