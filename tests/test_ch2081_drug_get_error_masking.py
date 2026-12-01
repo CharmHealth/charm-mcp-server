@@ -15,7 +15,44 @@ import pytest
 from fastmcp.exceptions import ToolError
 
 from tools import clinical_data
-from tests.test_clinical_data import _FakeAPIClient, _patch_client
+
+
+class _FakeAPIClient:
+    """Stands in for CharmHealthAPIClient -- returns canned responses keyed
+    by exact endpoint string, per HTTP method, and records what was sent.
+
+    Copied from tests/test_clinical_data.py rather than imported: tests/ has
+    no __init__.py, so `from tests.test_clinical_data import ...` only
+    resolves under `python -m pytest` (which adds cwd to sys.path) and raises
+    ModuleNotFoundError under a plain `uv run pytest`."""
+
+    def __init__(self, get_responses=None, post_responses=None, put_responses=None):
+        self._get = get_responses or {}
+        self._post = post_responses or {}
+        self._put = put_responses or {}
+        self.post_calls = []
+        self.put_calls = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def get(self, endpoint, params=None):
+        return self._get.get(endpoint, {})
+
+    async def post(self, endpoint, data=None, params=None):
+        self.post_calls.append((endpoint, data))
+        return self._post[endpoint]
+
+    async def put(self, endpoint, data=None, params=None):
+        self.put_calls.append((endpoint, data))
+        return self._put[endpoint]
+
+
+def _patch_client(monkeypatch, fake_client) -> None:
+    monkeypatch.setattr(clinical_data, "CharmHealthAPIClient", lambda **kwargs: fake_client)
 
 
 MEDICATION_RECORD = {
@@ -251,3 +288,27 @@ async def test_discontinue_supplement_happy_path_still_works(monkeypatch) -> Non
     assert len(fake.put_calls) == 1
     endpoint, _ = fake.put_calls[0]
     assert endpoint == "/patients/p1/supplements/s1"
+
+
+@pytest.mark.asyncio
+async def test_get_error_response_gives_different_advice_for_4xx_vs_5xx():
+    """A 404/403 from the lookup fails the same way on retry -- it's a wrong
+    record_id or missing param, not a transient condition. Only a 5xx, a 429,
+    or a network error is worth retrying. Guidance must not blanket-say
+    "retry" for both."""
+    from common.utils import get_error_response
+
+    not_found = get_error_response({"error": "HTTP 404: Not Found"}, "medication", "m1")
+    assert "won't help" in not_found["guidance"]
+    assert "action='list'" in not_found["guidance"]
+
+    server_error = get_error_response({"error": "HTTP 500: Internal Server Error"}, "medication", "m1")
+    assert "likely temporary" in server_error["guidance"]
+    assert "won't help" not in server_error["guidance"]
+
+    rate_limited = get_error_response({"error": "HTTP 429: Too Many Requests"}, "medication", "m1")
+    assert "likely temporary" in rate_limited["guidance"]
+    assert "won't help" not in rate_limited["guidance"]
+
+    network_error = get_error_response({"error": "Request failed: connection reset"}, "medication", "m1")
+    assert "likely temporary" in network_error["guidance"]
