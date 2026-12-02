@@ -83,12 +83,19 @@ def get_error_response(
 
     reason = str(resp["error"])[:200]  # the backend's own message -- can be long
 
+    # Auth/permission failures aren't a bad record_id and retrying won't help
+    # either -- neither the "verify the id" advice nor the "just retry" advice
+    # is true here. api_client.py surfaces these as "HTTP 401/403: ..." (a 401
+    # that survives its one refresh-and-retry) or "Token refresh failed: ..."
+    # (bad/expired credentials, no HTTP status at all).
+    match = re.match(r"HTTP (\d{3})", reason)
+    status = int(match.group(1)) if match else None
+    if status in (401, 403) or reason.startswith("Token refresh failed"):
+        advice = "This isn't a bad record_id -- the request itself wasn't authorized. Check the caller's credentials/permissions; retrying with the same auth won't help."
     # A 4xx other than 429 fails the same way on retry: it's a wrong id or a
     # missing parameter, not a transient condition. Only a 5xx, a 429, or a
     # network error is worth retrying.
-    match = re.match(r"HTTP (\d{3})", reason)
-    status = int(match.group(1)) if match else None
-    if status is not None and 400 <= status < 500 and status != 429:
+    elif status is not None and 400 <= status < 500 and status != 429:
         advice = verify_guidance or (
             f"The lookup was rejected, so retrying won't help. Verify the {resource_label} record_id with action='list'."
         )
