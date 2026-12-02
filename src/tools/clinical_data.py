@@ -12,7 +12,7 @@ class VitalEntry(BaseModel):
     vital_value: str = Field(description="The vital value")
     vital_unit: str = Field(default="", description="Unit of measurement (e.g., 'ft', 'ins', 'lbs', 'mmHg')")
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values
+from common.utils import build_params_from_locals, set_list_truncated, strip_empty_values
 from common.filtering import filter_items
 import logging
 import re
@@ -409,7 +409,9 @@ async def managePatientDrugs(
     # List filters
     status_filter: Optional[Literal["active", "inactive"]] = None,
     limit: Optional[int] = None,
-    
+    page: Optional[int] = None,
+    per_page: Optional[int] = None,
+
     ctx: Context = None,
 ) -> Dict[str, Any]:
     """
@@ -438,6 +440,7 @@ async def managePatientDrugs(
     List filters:
     - status_filter: e.g., status_filter="active"
     - limit: e.g., limit=25
+    - page / per_page (medications only): the EHR paginates medications server-side at 50 rows per page by default. A medication list result carries list_truncated — when it is true the patient has MORE medications than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete medication list (e.g. interaction or duplicate-therapy checks). per_page raises the page size.
     For medications: Use clear directions like "Take 1 tablet by mouth twice daily with food". comments is NOT supported for medications (confirmed live — the API rejects it); it's silently dropped with a WARNING in guidance if provided. Use directions or managePatientNotes() instead.
     For supplements: Provide dosage as integer (e.g., 5) and use strength for units (e.g., "500mg")
     route/dose_form/dosage_unit must be one of CharmHealth's fixed catalog values (e.g. route="oral", dose_form="tablet", dosage_unit="mg") — invalid values are rejected before the API is called.
@@ -472,9 +475,27 @@ async def managePatientDrugs(
             match action:
                 case "list":
                     if substance_type in ["medication"]:
-                        response = await client.get(f"/patients/{patient_id}/medications")
+                        # /patients/{id}/medications paginates server-side, defaulting to
+                        # 50 rows per page, via a Range built by hand in
+                        # PatientsAPIUtil.fetchPatientMedications (PatientsAPIUtil.java:4904
+                        # in charm-charmehr) — it over-fetches one row and reports
+                        # page_context.has_more_page on every response. That is this
+                        # endpoint's OWN logic, not the generic ReportSelectQuery engine
+                        # driven by <PageContext> in APIRequestByGet.xml that allergies /
+                        # supplements / quicknotes / recalls go through: different defaults,
+                        # no shared row cap. Don't assume parity between the two.
+                        list_params: Dict[str, Any] = {}
+                        if page is not None:
+                            list_params["page"] = page
+                        if per_page is not None:
+                            list_params["per_page"] = per_page
+                        response = await client.get(f"/patients/{patient_id}/medications", params=list_params)
                         if response.get("medications"):
                             meds = response.get("medications", [])
+                            # The size of THIS PAGE, not the patient's medication total —
+                            # the EHR sends no grand total. Kept under its existing name for
+                            # wire compatibility; list_truncated below is what a caller
+                            # should branch on.
                             total_count = len(meds)
 
                             wrappers = []
@@ -492,10 +513,24 @@ async def managePatientDrugs(
                             response["filtered_count"] = filtered["filtered_count"]
 
                             active_meds = [med for med in response["medications"] if med.get("is_active")]
-                            response["guidance"] = (
-                                f"Patient has {total_count} total medications; {filtered['filtered_count']} match the provided filters"
-                                f" ({len(active_meds)} active in returned list). Check managePatientAllergies() before prescribing new drugs."
+                            truncated = set_list_truncated(
+                                response,
+                                response,
+                                returned=len(response["medications"]),
+                                fetched=filtered["filtered_count"],
                             )
+                            guidance = (
+                                f"Showing {total_count} medications on this page; {filtered['filtered_count']} match the provided filters"
+                                f" ({len(active_meds)} active in returned list)."
+                            )
+                            if truncated:
+                                guidance += (
+                                    " WARNING: this is NOT the patient's complete medication list — more medications exist"
+                                    " than are shown here. Pass page=2 (then 3, ...) to read the rest, and do not state a"
+                                    " medication count or rule out an interaction/duplicate therapy from this page alone."
+                                )
+                            guidance += " Check managePatientAllergies() before prescribing new drugs."
+                            response["guidance"] = guidance
                     else:
                         # Get supplements
                         response = await client.get(f"/patients/{patient_id}/supplements")
