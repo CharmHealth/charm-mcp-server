@@ -4,7 +4,14 @@ from common.app_views import app_result
 from typing import Optional, List, Dict, Any, Literal, TypedDict, Union
 from datetime import date
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, set_list_truncated, strip_empty_values
+from common.utils import (
+    build_empty_page_guidance,
+    build_params_from_locals,
+    build_truncation_warning,
+    page_has_more,
+    set_list_truncated,
+    strip_empty_values,
+)
 from common.filtering import filter_items
 import asyncio
 import json
@@ -111,26 +118,42 @@ async def managePatientNotes(
                     response["total_count"] = total_count
                     response["filtered_count"] = filtered_count
 
-                    if response.get("quick_notes"):
-                        truncated = set_list_truncated(
-                            response,
-                            response,
-                            returned=len(response["quick_notes"]),
-                            fetched=filtered_count,
-                        )
+                    # Compute truncation on the raw page before deciding how to word
+                    # guidance — from_date/to_date/limit can legitimately empty this
+                    # page while more notes exist elsewhere (has_more_page true), and
+                    # a page-aware empty message must not read as "patient has zero
+                    # notes" when it's really "zero notes on THIS page" (CH-2444 review).
+                    note_count = len(response["quick_notes"])
+                    truncated = set_list_truncated(
+                        response,
+                        response,
+                        returned=note_count,
+                        fetched=filtered_count,
+                    )
+                    _api_has_more = page_has_more(response)
+                    _limit_dropped = filtered_count > note_count
+
+                    if note_count > 0:
                         guidance = (
                             f"Showing {total_count} clinical notes on this page; {filtered_count} match the provided filters."
                             " These are visible to all providers during patient care."
                         )
                         if truncated:
-                            guidance += (
-                                " WARNING: this is NOT the patient's complete note list — more notes exist than are"
-                                " shown here. Pass page=2 (then 3, ...) to read the rest."
+                            guidance = build_truncation_warning(
+                                guidance, "notes", api_has_more=_api_has_more,
+                                limit_dropped=_limit_dropped, page=page,
                             )
                         guidance += " Use action='add' for new important clinical information."
-                        response["guidance"] = guidance
                     else:
-                        response["guidance"] = "No clinical notes found matching the provided filters. Use action='add' to document important patient information for provider awareness."
+                        guidance = build_empty_page_guidance(
+                            "clinical notes", total_count=total_count, filtered_count=filtered_count,
+                            page=page, api_has_more=_api_has_more, limit=limit,
+                            none_documented_msg=(
+                                "No clinical notes documented. Use action='add' to document important"
+                                " patient information for provider awareness."
+                            ),
+                        )
+                    response["guidance"] = guidance
                     return app_result(strip_empty_values(response), "note_list")
                     
                 case "add":
@@ -287,26 +310,39 @@ async def managePatientRecalls(
                     response["total_count"] = total_count
                     response["filtered_count"] = filtered_count
 
-                    if response.get("recall"):
-                        recall_count = len(response["recall"])
-                        active_recalls = [r for r in response["recall"] if str(r.get("status", "")).lower() == "active"]
+                    # Compute truncation on the raw page before deciding how to word
+                    # guidance — type_filter/from_date/to_date/limit can legitimately
+                    # empty this page while more recalls exist elsewhere (has_more_page
+                    # true); see managePatientNotes above for the same fix (CH-2444 review).
+                    recall_count = len(response["recall"])
+                    truncated = set_list_truncated(
+                        response,
+                        response,
+                        returned=recall_count,
+                        fetched=filtered_count,
+                    )
+                    _api_has_more = page_has_more(response)
+                    _limit_dropped = filtered_count > recall_count
 
-                        truncated = set_list_truncated(
-                            response,
-                            response,
-                            returned=recall_count,
-                            fetched=filtered_count,
-                        )
+                    if recall_count > 0:
+                        active_recalls = [r for r in response["recall"] if str(r.get("status", "")).lower() == "active"]
                         guidance = f"Showing {recall_count} recalls on this page, {len(active_recalls)} active"
                         if truncated:
-                            guidance += (
-                                ". WARNING: this is NOT the patient's complete recall list — more recalls exist than"
-                                " are shown here. Pass page=2 (then 3, ...) to read the rest"
+                            guidance = build_truncation_warning(
+                                guidance, "recalls", api_has_more=_api_has_more,
+                                limit_dropped=_limit_dropped, page=page,
                             )
                         guidance += ". These ensure timely preventive care and follow-up visits. Schedule appointments with manageAppointments() when recalls are due."
-                        response["guidance"] = guidance
                     else:
-                        response["guidance"] = "No recalls scheduled matching the provided filters. Use action='add' to schedule preventive care reminders based on clinical guidelines and patient needs."
+                        guidance = build_empty_page_guidance(
+                            "recalls", total_count=total_count, filtered_count=filtered_count,
+                            page=page, api_has_more=_api_has_more, limit=limit,
+                            none_documented_msg=(
+                                "No recalls scheduled. Use action='add' to schedule preventive care reminders"
+                                " based on clinical guidelines and patient needs."
+                            ),
+                        )
+                    response["guidance"] = guidance
                     return app_result(strip_empty_values(response), "recall_list")
                     
                 case "add":

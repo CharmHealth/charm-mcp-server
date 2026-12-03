@@ -590,3 +590,74 @@ def test_medication_list_has_no_banner_when_not_truncated() -> None:
     )
 
     assert "More medications exist" not in blob
+
+
+# CH-2444 review finding: allergy_list_view/supplement_list_view/
+# recall_list_view/note_list_view never got the same banner medication_list_view
+# has, so a client reading structured_content would see a complete-looking card
+# for 4 of 5 list widgets even when list_truncated is true.
+
+def test_allergy_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [{"allergen": "Penicillin", "patient_allergy_id": "a1"}],
+             "list_truncated": True},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More allergies exist" in blob
+    assert "not the patient's complete allergy list" in blob
+
+
+def test_allergy_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [{"allergen": "Penicillin", "patient_allergy_id": "a1"}],
+             "list_truncated": False},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More allergies exist" not in blob
+
+
+def test_supplement_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"supplements": [{"supplement_name": "Vitamin D", "patient_supplement_id": "s1"}],
+             "list_truncated": True},
+            "supplement_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More supplements exist" in blob
+
+
+def test_recall_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"recall": [{"recall_type": "Annual Physical", "patient_recall_id": "r1"}],
+             "list_truncated": True},
+            "recall_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More recalls exist" in blob
+
+
+def test_note_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"quick_notes": [{"notes": "Patient called", "quick_notes_id": "n1"}],
+             "list_truncated": True},
+            "note_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More notes exist" in blob
