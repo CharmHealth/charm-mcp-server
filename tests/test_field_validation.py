@@ -4,6 +4,8 @@ managePatientDiagnoses (mutation-forms field-format validation fix)."""
 
 from __future__ import annotations
 
+import pytest
+
 from common.field_validation import check_email, check_icd10, check_phone, check_zip_code
 
 
@@ -119,6 +121,16 @@ def test_icd10_without_dot_is_accepted() -> None:
     cleaned, err = check_icd10("l239")
     assert err is None
     assert cleaned == "L239"
+
+
+@pytest.mark.parametrize("code", ["Z3A.20", "M1A.0110", "C4A", "D3A"])
+def test_icd10_letter_in_third_position_is_accepted(code: str) -> None:
+    """Real ICD-10-CM categories (weeks-of-gestation, chronic gout, and other
+    alpha-numeric subcategories) carry a letter, not just a digit, in the
+    third character — e.g. Z3A (gestation weeks), M1A (chronic gout)."""
+    cleaned, err = check_icd10(code)
+    assert err is None
+    assert cleaned == code
 
 
 def test_zip_code_not_format_checked_for_non_us_country() -> None:

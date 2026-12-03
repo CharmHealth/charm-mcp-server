@@ -17,7 +17,7 @@ from typing import Any, Optional, Tuple
 PHONE_PATTERN = re.compile(r"^[0-9+-]+$")
 EMAIL_PATTERN = re.compile(r"^[\w]([\w\-.+']*)@([\w-]+\.)+[a-zA-Z]{2,22}$")
 ZIP_PATTERN = re.compile(r"^\d{5}(-\d{4})?$")
-ICD10_PATTERN = re.compile(r"^[A-Za-z]\d{2}(\.?[A-Za-z0-9]{1,4})?$")
+ICD10_PATTERN = re.compile(r"^[A-Za-z]\d[A-Za-z0-9](\.?[A-Za-z0-9]{1,4})?$")
 
 
 def normalize_phone(value: str) -> str:
@@ -88,5 +88,5 @@ def check_icd10(value: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
         return value, None
     cleaned = value.strip().upper()
     if not ICD10_PATTERN.match(cleaned):
-        return cleaned, "must be ICD-10 format: one letter, two digits, optionally followed by '.' and 1-4 alphanumeric characters (e.g. L23.9, S72.001A, or L239)"
+        return cleaned, "must be ICD-10 format: one letter, one digit, one letter-or-digit, optionally followed by '.' and 1-4 alphanumeric characters (e.g. L23.9, S72.001A, Z3A.20, or L239)"
     return cleaned, None
