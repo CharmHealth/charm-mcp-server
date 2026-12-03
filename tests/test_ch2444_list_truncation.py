@@ -25,9 +25,11 @@ from tools import clinical_data, clinical_support
 
 
 class _FakeAPIClient:
-    def __init__(self, get_responses=None):
+    def __init__(self, get_responses=None, put_responses=None):
         self._get = get_responses or {}
+        self._put = put_responses or {}
         self.get_calls: list[tuple[str, dict | None]] = []
+        self.put_calls: list[tuple[str, dict | None]] = []
 
     async def __aenter__(self):
         return self
@@ -37,7 +39,14 @@ class _FakeAPIClient:
 
     async def get(self, endpoint, params=None):
         self.get_calls.append((endpoint, params))
-        return self._get.get(endpoint, {})
+        value = self._get.get(endpoint, {})
+        # Supports a callable keyed by endpoint for page-dependent responses
+        # (the update/discontinue page-walk tests need page 1 vs page 2 to differ).
+        return value(params) if callable(value) else value
+
+    async def put(self, endpoint, data=None):
+        self.put_calls.append((endpoint, data))
+        return self._put.get(endpoint, {})
 
 
 def _patch_client(monkeypatch, module, fake_client) -> None:
@@ -284,3 +293,330 @@ async def test_recalls_has_more_page_literal_string_false_is_not_truthy(monkeypa
     result = _payload(await clinical_support.managePatientRecalls(action="list", patient_id="p1"))
 
     assert result["list_truncated"] is False
+
+
+# ---------------------------------------------------------------------------
+# PR #47 review: empty page past the end must not read as "patient has none"
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_allergies_empty_page_past_end_is_not_a_false_negative(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/allergies": {"allergies": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientAllergies(action="list", patient_id="p1", page=3))
+
+    assert "No allergies documented" not in result["guidance"]
+    assert "end of" in result["guidance"].lower()
+
+
+@pytest.mark.asyncio
+async def test_allergies_page1_truly_empty_still_says_none_documented(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/allergies": {"allergies": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientAllergies(action="list", patient_id="p1"))
+
+    assert "No allergies documented" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_supplements_empty_page_past_end_is_not_a_false_negative(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/supplements": {"supplements": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="supplement", page=3,
+    ))
+
+    assert "No supplements/vitamins documented" not in result["guidance"]
+    assert "end of" in result["guidance"].lower()
+
+
+@pytest.mark.asyncio
+async def test_notes_empty_page_past_end_is_not_a_false_negative(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/quicknotes": {"quick_notes": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientNotes(action="list", patient_id="p1", page=3))
+
+    assert "No clinical notes documented" not in result["guidance"]
+    assert "end of" in result["guidance"].lower()
+
+
+@pytest.mark.asyncio
+async def test_recalls_empty_page_past_end_is_not_a_false_negative(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/recalls": {"recall": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientRecalls(action="list", patient_id="p1", page=3))
+
+    assert "No recalls scheduled" not in result["guidance"]
+    assert "end of" in result["guidance"].lower()
+
+
+# ---------------------------------------------------------------------------
+# PR #47 review: filters emptying a non-empty page must not silently drop
+# the truncation flag (notes/recalls computed it only inside the post-filter
+# truthy check; allergies/supplements already computed it before filtering)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_notes_filtered_to_empty_still_sets_list_truncated(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/quicknotes": {
+            "quick_notes": _notes(5),
+            "page_context": {"has_more_page": "true"},
+        },
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientNotes(
+        action="list", patient_id="p1", from_date="2099-01-01",  # filters every note out
+    ))
+
+    assert result["list_truncated"] is True
+    assert "more pages exist" in result["guidance"].lower()
+
+
+@pytest.mark.asyncio
+async def test_recalls_filtered_to_empty_still_sets_list_truncated(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/recalls": {
+            "recall": _recalls(5),
+            "page_context": {"has_more_page": "true"},
+        },
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientRecalls(
+        action="list", patient_id="p1", type_filter="Nonexistent Type",
+    ))
+
+    assert result["list_truncated"] is True
+    assert "more pages exist" in result["guidance"].lower()
+
+
+# ---------------------------------------------------------------------------
+# PR #47 review: cause-specific guidance — don't tell a caller already past
+# page 1 to "pass page=2" again, and don't tell a limit-drop caller to page
+# forward (paging does nothing for rows a limit cut from the current page)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_allergies_truncation_warning_advances_from_current_page(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/allergies": {
+            "allergies": _allergies(2),
+            "page_context": {"has_more_page": "true"},
+        },
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientAllergies(action="list", patient_id="p1", page=3))
+
+    assert "page=4" in result["guidance"]
+    assert "page=2" not in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_notes_limit_drop_warning_does_not_suggest_paging(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/quicknotes": {
+            "quick_notes": _notes(8),
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientNotes(action="list", patient_id="p1", limit=5))
+
+    assert result["list_truncated"] is True
+    assert "hidden by the limit filter" in result["guidance"]
+    assert "Pass page=" not in result["guidance"]
+
+
+# ---------------------------------------------------------------------------
+# PR #47 review: supplement update/discontinue must find a record on page 2+
+# (mirrors CH-2443's _find_medication_by_id fix for medications)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_supplement_update_finds_record_on_page_2(monkeypatch) -> None:
+    page1 = {"supplements": _supplements(50), "page_context": {"has_more_page": "true"}}
+    page2 = {
+        "supplements": [{"patient_supplement_id": "page2-item", "supplement_name": "Vitamin D", "status": "Active"}],
+        "page_context": {"has_more_page": "false"},
+    }
+
+    def paged_get(params):
+        return page2 if (params or {}).get("page") == 2 else page1
+
+    fake = _FakeAPIClient(
+        get_responses={"/patients/p1/supplements": paged_get},
+        put_responses={"/patients/p1/supplements/page2-item": {"supplements": [{"supplement_name": "Vitamin D"}]}},
+    )
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = await clinical_data.managePatientDrugs(
+        action="update", patient_id="p1", substance_type="supplement",
+        record_id="page2-item", dosage="10",
+    )
+
+    assert "not found" not in json.dumps(result)
+    put_endpoint, put_data = fake.put_calls[0]
+    assert put_endpoint == "/patients/p1/supplements/page2-item"
+    assert put_data["supplement_name"] == "Vitamin D"
+
+
+@pytest.mark.asyncio
+async def test_allergies_filtered_to_zero_on_nonempty_page_mentions_filters(monkeypatch) -> None:
+    """Self-review finding: the outer gate used to check the RAW page, so a
+    filter emptying an otherwise non-empty page fell into the "found items"
+    branch and said "Showing 0 allergies" with no mention of filtering."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/allergies": {
+            "allergies": _allergies(2),  # both Moderate, below
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientAllergies(
+        action="list", patient_id="p1", severity_filter="Severe",
+    ))
+
+    assert "Showing 0 allergies" not in result["guidance"]
+    assert "match the provided filters" in result["guidance"]
+    assert "list_truncated" in result
+
+
+@pytest.mark.asyncio
+async def test_allergies_empty_page_past_end_sets_list_truncated_key(monkeypatch) -> None:
+    """Self-review finding: list_truncated was entirely absent (not even
+    False) when the raw page itself was empty."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/allergies": {"allergies": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientAllergies(action="list", patient_id="p1", page=3))
+
+    assert "list_truncated" in result
+    assert result["list_truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_supplements_empty_page_past_end_sets_list_truncated_key(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/supplements": {"supplements": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="supplement", page=3,
+    ))
+
+    assert "list_truncated" in result
+    assert result["list_truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_recalls_limit_zero_is_not_misattributed_to_filters(monkeypatch) -> None:
+    """Self-review finding: a limit-induced empty result (no date/type filter
+    supplied) was blamed on "the provided filters" and told to page forward,
+    which cannot surface limit-dropped rows."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/recalls": {
+            "recall": _recalls(5),
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientRecalls(action="list", patient_id="p1", limit=0))
+
+    assert "limit=0" in result["guidance"]
+    assert "hid" in result["guidance"].lower()
+    assert "More pages exist" not in result["guidance"]  # paging won't surface limit-dropped rows
+    assert "No recalls" not in result["guidance"]  # 5 recalls DID match — limit hid them, not "none found"
+    assert result["list_truncated"] is True
+
+
+# ---------------------------------------------------------------------------
+# Self-review finding: _find_supplement_by_id / _find_medication_by_id
+# treated a failed GET identically to "no more pages" and reported a real
+# record as "not found" instead of surfacing the backend error.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_find_supplement_by_id_surfaces_backend_error_not_a_false_not_found(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/supplements": lambda params: {"error": "upstream timeout"},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    # with_tool_metrics() raises ToolError for any dict result carrying an
+    # "error" key — the tool itself never returns it as a plain dict here.
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="update", patient_id="p1", substance_type="supplement", record_id="real-id", dosage="5",
+        )
+
+    assert "Supplement record real-id not found" not in str(exc_info.value)
+    assert "upstream timeout" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_find_medication_by_id_surfaces_backend_error_not_a_false_not_found(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": lambda params: {"error": "upstream timeout"},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="update", patient_id="p1", substance_type="medication", record_id="real-id", directions="x",
+        )
+
+    assert "Medication record real-id not found" not in str(exc_info.value)
+    assert "upstream timeout" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_supplement_discontinue_finds_record_on_page_2(monkeypatch) -> None:
+    page1 = {"supplements": _supplements(50), "page_context": {"has_more_page": "true"}}
+    page2 = {
+        "supplements": [{"patient_supplement_id": "page2-item", "supplement_name": "Vitamin D", "status": "Active"}],
+        "page_context": {"has_more_page": "false"},
+    }
+
+    def paged_get(params):
+        return page2 if (params or {}).get("page") == 2 else page1
+
+    fake = _FakeAPIClient(
+        get_responses={"/patients/p1/supplements": paged_get},
+        put_responses={"/patients/p1/supplements/page2-item": {"supplements": [{"supplement_name": "Vitamin D"}]}},
+    )
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = await clinical_data.managePatientDrugs(
+        action="discontinue", patient_id="p1", substance_type="supplement", record_id="page2-item",
+    )
+
+    assert "not found" not in json.dumps(result)
+    put_endpoint, put_data = fake.put_calls[0]
+    assert put_endpoint == "/patients/p1/supplements/page2-item"
+    assert put_data["status"] == "Inactive"
