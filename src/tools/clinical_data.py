@@ -466,7 +466,7 @@ async def managePatientDrugs(
     List filters:
     - status_filter: e.g., status_filter="active"
     - limit: e.g., limit=25
-    - page / per_page (medications only): the EHR paginates medications server-side at 50 rows per page by default. A medication list result carries list_truncated — when it is true the patient has MORE medications than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete medication list (e.g. interaction or duplicate-therapy checks). per_page raises the page size.
+    - page / per_page: the EHR paginates medications and supplements server-side (medications: 50 rows/page default via a hand-written range; supplements: 50 rows/page default via the generic report engine). A list result carries list_truncated — when it is true the patient has MORE items than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete list (e.g. interaction or duplicate-therapy checks for medications). per_page raises the page size.
     For medications: Use clear directions like "Take 1 tablet by mouth twice daily with food". comments is NOT supported for medications (confirmed live — the API rejects it); it's silently dropped with a WARNING in guidance if provided. Use directions or managePatientNotes() instead.
     For supplements: Provide dosage as integer (e.g., 5) and use strength for units (e.g., "500mg")
     route/dose_form/dosage_unit must be one of CharmHealth's fixed catalog values (e.g. route="oral", dose_form="tablet", dosage_unit="mg") — invalid values are rejected before the API is called.
@@ -580,8 +580,17 @@ async def managePatientDrugs(
                             guidance += " Check managePatientAllergies() before prescribing new drugs."
                             response["guidance"] = guidance
                     else:
-                        # Get supplements
-                        response = await client.get(f"/patients/{patient_id}/supplements")
+                        # /patients/{id}/supplements paginates server-side via the
+                        # generic ReportSelectQuery engine, defaulting to 50 rows/page,
+                        # and writes page_context.has_more_page on every response —
+                        # same engine allergies/quicknotes/recalls use, NOT the
+                        # hand-written Range the medication branch above uses.
+                        list_params = {}
+                        if page is not None:
+                            list_params["page"] = page
+                        if per_page is not None:
+                            list_params["per_page"] = per_page
+                        response = await client.get(f"/patients/{patient_id}/supplements", params=list_params)
                         if response.get("supplements"):
                             supps = response.get("supplements", [])
                             total_count = len(supps)
@@ -611,10 +620,23 @@ async def managePatientDrugs(
                             response["filtered_count"] = filtered["filtered_count"]
 
                             active_supps = [s for s in response["supplements"] if str(s.get("status", "")).casefold() == "active"]
-                            response["guidance"] = (
-                                f"Patient has {total_count} total supplements/vitamins; {filtered['filtered_count']} match the provided filters"
-                                f" ({len(active_supps)} active in returned list). Use action='add' to document new supplements."
+                            truncated = set_list_truncated(
+                                response,
+                                response,
+                                returned=len(response["supplements"]),
+                                fetched=filtered["filtered_count"],
                             )
+                            guidance = (
+                                f"Showing {total_count} supplements on this page; {filtered['filtered_count']} match the provided filters"
+                                f" ({len(active_supps)} active in returned list)."
+                            )
+                            if truncated:
+                                guidance += (
+                                    " WARNING: this is NOT the patient's complete supplement list — more supplements exist"
+                                    " than are shown here. Pass page=2 (then 3, ...) to read the rest."
+                                )
+                            guidance += " Use action='add' to document new supplements."
+                            response["guidance"] = guidance
                     
                     # From substance_type, not the payload: strip_empty_values
                     # drops an empty supplements list, so a patient with none
@@ -964,7 +986,9 @@ async def managePatientAllergies(
     severity_filter: Optional[str] = None,
     type_filter: Optional[str] = None,
     limit: Optional[int] = None,
-    
+    page: Optional[int] = None,
+    per_page: Optional[int] = None,
+
     ctx: Context = None,
 ) -> Dict[str, Any]:
     """
@@ -992,19 +1016,34 @@ async def managePatientAllergies(
     - severity_filter: e.g., severity_filter="Severe"
     - type_filter: e.g., type_filter="Drug"
     - limit: e.g., limit=50
+    - page / per_page: the EHR paginates allergies server-side at 50 rows per page by default. An allergy list result carries list_truncated — when it is true the patient has MORE allergies than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete allergy list. per_page raises the page size.
 
     When required parameters are missing, ask the user to provide the specific values rather than proceeding with defaults or auto-generated values.
     </instructions>
     """
     auth = resolve_auth("managePatientAllergies")
-    
+
     async with CharmHealthAPIClient(**auth.client_kwargs()) as client:
         try:
             match action:
                 case "list":
-                    response = await client.get(f"/patients/{patient_id}/allergies")
+                    # /patients/{id}/allergies paginates server-side via the generic
+                    # ReportSelectQuery engine (APIRequestByGet.xml's <PageContext>
+                    # block), defaulting to 50 rows/page, and writes
+                    # page_context.has_more_page on every response. This is the SAME
+                    # generic engine supplements/quicknotes/recalls use — NOT the
+                    # hand-written Range managePatientDrugs's medication branch uses.
+                    list_params: Dict[str, Any] = {}
+                    if page is not None:
+                        list_params["page"] = page
+                    if per_page is not None:
+                        list_params["per_page"] = per_page
+                    response = await client.get(f"/patients/{patient_id}/allergies", params=list_params)
                     if response.get("allergies"):
                         allergies = response.get("allergies", [])
+                        # The size of THIS PAGE, not the patient's allergy total — kept
+                        # under its existing name for wire compatibility; list_truncated
+                        # below is what a caller should branch on.
                         total_count = len(allergies)
 
                         wrappers = []
@@ -1028,10 +1067,21 @@ async def managePatientAllergies(
 
                         allergy_count = len(response["allergies"])
                         severe_allergies = [a for a in response["allergies"] if str(a.get("severity", "")).lower() in ["severe", "life-threatening"]]
-                        
-                        guidance = f"Patient has {allergy_count} documented allergies"
+
+                        truncated = set_list_truncated(
+                            response,
+                            response,
+                            returned=allergy_count,
+                            fetched=filtered["filtered_count"],
+                        )
+                        guidance = f"Showing {allergy_count} allergies on this page"
                         if severe_allergies:
                             guidance += f", including {len(severe_allergies)} severe/life-threatening allergies"
+                        if truncated:
+                            guidance += (
+                                ". WARNING: this is NOT the patient's complete allergy list — more allergies exist"
+                                " than are shown here. Pass page=2 (then 3, ...) to read the rest before ruling out an allergy."
+                            )
                         guidance += ". CRITICAL: Review all allergies before prescribing with manageMedications() or managePatientDrugs()."
                         response["guidance"] = guidance
                     else:
