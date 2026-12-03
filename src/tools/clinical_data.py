@@ -524,10 +524,32 @@ async def managePatientDrugs(
                                 f" ({len(active_meds)} active in returned list)."
                             )
                             if truncated:
+                                # Two distinct, independent causes — say the one(s) that
+                                # actually apply, not a one-size-fits-all "pass page=2".
+                                # The API has more pages (page_context.has_more_page) and
+                                # the client-side `limit` dropping rows from THIS page are
+                                # different problems with different fixes: paging forward
+                                # does nothing for a limit-drop (the hidden rows are on the
+                                # page you already have), and re-suggesting page=2 to a
+                                # caller already on page=3+ just repeats a page they've seen.
+                                _page_ctx = response.get("page_context") or {}
+                                _api_has_more = str(_page_ctx.get("has_more_page", "")).strip().lower() == "true"
+                                _limit_dropped = filtered["filtered_count"] > len(response["medications"])
                                 guidance += (
                                     " WARNING: this is NOT the patient's complete medication list — more medications exist"
-                                    " than are shown here. Pass page=2 (then 3, ...) to read the rest, and do not state a"
-                                    " medication count or rule out an interaction/duplicate therapy from this page alone."
+                                    " than are shown here."
+                                )
+                                if _api_has_more:
+                                    guidance += f" Pass page={(page or 1) + 1} to read the rest."
+                                if _limit_dropped:
+                                    guidance += (
+                                        " Some medications were also hidden by the limit filter — raise or remove limit to"
+                                        " see them; paging will not surface rows cut by limit."
+                                    )
+                                guidance += (
+                                    " Do not state a medication count or rule out an interaction/duplicate therapy from"
+                                    " this page alone. If you combine rows across pages, dedupe by patient_medication_id"
+                                    " first — adjacent pages are not guaranteed not to overlap."
                                 )
                             guidance += " Check managePatientAllergies() before prescribing new drugs."
                             response["guidance"] = guidance

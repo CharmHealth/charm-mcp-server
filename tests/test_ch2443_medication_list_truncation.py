@@ -1,0 +1,310 @@
+"""Tests for CH-2443: managePatientDrugs(action="list", substance_type="medication")
+silently reporting a page of medications as the patient's complete list.
+
+/patients/{id}/medications paginates server-side (EHR default per_page=50,
+PatientsAPIUtil.fetchPatientMedications, PatientsAPIUtil.java:4904) and writes
+page_context.has_more_page as the STRING "true"/"false" on every response
+(PatientsAPIUtil.java:5216) — not a JSON boolean. Covers the shared
+set_list_truncated() helper in isolation, then its wiring into the medication
+list branch: page/per_page pass-through, the has_more_page string-coercion
+trap, and the independent client-side limit-drop trap documented in
+patient_management.py's encounters read.
+
+Fixture copied rather than imported from tests.test_clinical_data — per the
+CH-2081 PR review, importing it there resolves under `python -m pytest` (adds
+cwd to sys.path) but raises ModuleNotFoundError under plain `uv run pytest`
+(no tests/__init__.py). Always verify with `uv run pytest`.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from common.utils import set_list_truncated
+from tools import clinical_data
+
+
+class _FakeAPIClient:
+    def __init__(self, get_responses=None):
+        self._get = get_responses or {}
+        self.get_calls: list[tuple[str, dict | None]] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def get(self, endpoint, params=None):
+        self.get_calls.append((endpoint, params))
+        return self._get.get(endpoint, {})
+
+
+def _patch_client(monkeypatch, fake_client) -> None:
+    monkeypatch.setattr(clinical_data, "CharmHealthAPIClient", lambda **kwargs: fake_client)
+
+
+def _meds(n: int, *, active: bool = True) -> list[dict]:
+    return [{"patient_medication_id": str(i), "drug_name": f"Drug {i}", "is_active": active} for i in range(n)]
+
+
+def _payload(tool_result) -> dict:
+    """managePatientDrugs is an app tool — app_result() puts the JSON data in
+    `content` (what cortex/NoEHR read) and the Prefab component in
+    `structured_content` (see test_wire_contract.py). Unwrap to the data."""
+    return json.loads("\n".join(b.text for b in tool_result.content if hasattr(b, "text")))
+
+
+# ---------------------------------------------------------------------------
+# set_list_truncated() — helper in isolation
+# ---------------------------------------------------------------------------
+
+def test_set_list_truncated_true_when_has_more_page_bool_true():
+    result = {}
+    truncated = set_list_truncated(result, {"page_context": {"has_more_page": True}}, returned=5)
+    assert truncated is True
+    assert result["list_truncated"] is True
+
+
+def test_set_list_truncated_string_false_is_not_truthy():
+    """Pins the bool("false") == True trap the EHR's string serialization invites."""
+    result = {}
+    truncated = set_list_truncated(result, {"page_context": {"has_more_page": "false"}}, returned=5)
+    assert truncated is False
+    assert result["list_truncated"] is False
+
+
+def test_set_list_truncated_string_true_case_insensitive():
+    result = {}
+    truncated = set_list_truncated(result, {"page_context": {"has_more_page": "TRUE"}}, returned=5)
+    assert truncated is True
+
+
+def test_set_list_truncated_missing_page_context_is_false():
+    result = {}
+    truncated = set_list_truncated(result, {}, returned=5)
+    assert truncated is False
+
+
+def test_set_list_truncated_fetched_omitted_no_limit_drop_detected():
+    """Call sites that apply no client-side limit pass no `fetched` — must not
+    crash comparing None to an int, and must rely on has_more_page alone."""
+    result = {}
+    truncated = set_list_truncated(result, {"page_context": {"has_more_page": "false"}}, returned=5)
+    assert truncated is False
+
+
+def test_set_list_truncated_limit_drop_flags_even_when_api_reports_complete():
+    result = {}
+    truncated = set_list_truncated(
+        result, {"page_context": {"has_more_page": "false"}}, returned=10, fetched=13,
+    )
+    assert truncated is True
+
+
+def test_set_list_truncated_returns_the_flag_it_set():
+    result = {}
+    assert set_list_truncated(result, {"page_context": {"has_more_page": "true"}}, returned=1) == result["list_truncated"]
+
+
+# ---------------------------------------------------------------------------
+# managePatientDrugs(action="list", substance_type="medication") — ticket's
+# own Test Cases field (customfield_10186), in order
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_case1_truncated_page_warns_and_page_param_fetches_next(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(2),
+            "page_context": {"has_more_page": "true"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication",
+    ))
+
+    assert result["list_truncated"] is True
+    assert "more" in result["guidance"].lower() or "NOT the patient's complete" in result["guidance"]
+    assert "total medications" not in result["guidance"]  # never states page count as the total
+
+    await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", page=2,
+    )
+    endpoint, params = fake.get_calls[-1]
+    assert endpoint == "/patients/p1/medications"
+    assert params == {"page": 2}
+
+
+@pytest.mark.asyncio
+async def test_case2_single_page_is_not_flagged_and_guidance_is_unchanged(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(3),
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication",
+    ))
+
+    assert result["list_truncated"] is False
+    assert "WARNING" not in result["guidance"]
+    assert "Showing 3 medications on this page" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_case3_has_more_page_literal_string_false_is_not_truthy(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(1),
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication",
+    ))
+
+    assert result["list_truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_case4_client_side_limit_truncates_even_when_api_reports_complete(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(13),
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", limit=10,
+    ))
+
+    assert result["list_truncated"] is True
+    assert len(result["medications"]) == 10
+
+
+@pytest.mark.asyncio
+async def test_per_page_is_passed_through_to_the_api(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {"medications": _meds(1), "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", per_page=100,
+    )
+
+    endpoint, params = fake.get_calls[0]
+    assert endpoint == "/patients/p1/medications"
+    assert params == {"per_page": 100}
+
+
+@pytest.mark.asyncio
+async def test_no_page_params_sends_no_page_or_per_page(monkeypatch) -> None:
+    """Default call (no page/per_page passed) must not send empty/None params —
+    matches the existing convention (task_management.py's `list` action)."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {"medications": _meds(1)},
+    })
+    _patch_client(monkeypatch, fake)
+
+    await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication",
+    )
+
+    endpoint, params = fake.get_calls[0]
+    assert endpoint == "/patients/p1/medications"
+    assert params == {}
+
+
+# ---------------------------------------------------------------------------
+# Cause-specific WARNING text — PR review findings: a one-size-fits-all
+# "pass page=2" is wrong when the real cause is a client-side `limit` (paging
+# won't surface rows dropped from the current page) or when the caller is
+# already past page 1 (page=2 would repeat a page they've seen).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_truncation_from_api_pages_suggests_the_actual_next_page(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(2),
+            "page_context": {"has_more_page": "true"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", page=3,
+    ))
+
+    assert "page=4" in result["guidance"]
+    assert "hidden by the limit filter" not in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_truncation_from_limit_alone_does_not_suggest_paging(monkeypatch) -> None:
+    """has_more_page false, but `limit` cut rows from the page already fetched —
+    paging forward would not help, so the guidance must not tell the caller to."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(8),
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", limit=5,
+    ))
+
+    assert result["list_truncated"] is True
+    assert "hidden by the limit filter" in result["guidance"]
+    assert "page=" not in result["guidance"].split("WARNING")[1].split("hidden by the limit")[0]
+
+
+@pytest.mark.asyncio
+async def test_truncation_from_both_causes_mentions_both(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(8),
+            "page_context": {"has_more_page": "true"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", limit=5,
+    ))
+
+    assert "page=2" in result["guidance"]
+    assert "hidden by the limit filter" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_truncated_guidance_includes_dedupe_advice(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(2),
+            "page_context": {"has_more_page": "true"},
+        },
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication",
+    ))
+
+    assert "dedupe" in result["guidance"].lower()
+    assert "patient_medication_id" in result["guidance"]
