@@ -102,6 +102,51 @@ _SOAP_NOTE_FIELDS = (
 )
 
 
+# Param name -> EHR field name for manageEncounter(action="update")'s free-text
+# note sections on a SOAP chart, written via POST /soap/encounters/{id}. Per
+# ChartsAPIHandler.saveSOAPNotes (charm-charmehr): physical_examination,
+# assessment_notes, treatment_notes, past_medical_history, family_history,
+# social_history and diets share their read-contract spelling (_SOAP_NOTE_FIELDS
+# above); history_of_present_illness, life_style and instructions do not.
+_SOAP_NOTE_WRITE_KEYS = {
+    "physical_examination": "physical_examination",
+    "assessment_notes": "assessment_notes",
+    "treatment_notes": "treatment_notes",
+    "history_of_present_illness": "present_illness_history",
+    "past_medical_history": "past_medical_history",
+    "family_history": "family_history",
+    "social_history": "social_history",
+    "diets": "diets",
+    "life_style": "lifestyle",
+    "instructions": "patient_notes",
+}
+
+# Same, for a non-SOAP (Comprehensive/Brief/Quick) chart, written via POST
+# /patients/{patient_id}/encounters/{encounter_id}/save. Per
+# ChartsBeanImpl.addOrUpdateEncounterNotes (charm-charmehr) — this endpoint has
+# its own field set, distinct from the SOAP one above: family_history and
+# social_history collapse into one family_and_social_history field, and it adds
+# symptoms, self_notes, follow_up_appointment, review_of_systems,
+# condition_related_to and psychotherapy_notes, which don't exist on a SOAP chart.
+_CLINICAL_NOTE_WRITE_KEYS = {
+    "physical_examination": "physical_examination",
+    "assessment_notes": "assessment_notes",
+    "treatment_notes": "treatment_notes",
+    "history_of_present_illness": "present_illness_history",
+    "past_medical_history": "past_medical_history",
+    "family_and_social_history": "family_social_history",
+    "diets": "diets",
+    "life_style": "lifestyle",
+    "instructions": "patient_notes",
+    "symptoms": "symptoms",
+    "self_notes": "self_notes",
+    "follow_up_appointment": "followup_notes",
+    "review_of_systems": "review_of_systems",
+    "condition_related_to": "condition_related_to",
+    "psychotherapy_notes": "psychotherapy_notes",
+}
+
+
 def _is_live_entry(entry: dict) -> bool:
     return (
         str(entry.get("is_entry_deleted", "")).lower() != "true"
@@ -190,6 +235,26 @@ async def manageEncounter(
     template_ids: Optional[str] = None,  # comma-separated template IDs to attach (update action)
     entries: Optional[str] = None,  # JSON array: [{"entry_id": "...", "answer": "..."}] (update action)
 
+    # Update action: free-text encounter-note sections. Shared by both chart
+    # types unless noted; chart_type is auto-detected (see <instructions>).
+    physical_examination: Optional[str] = None,
+    assessment_notes: Optional[str] = None,
+    treatment_notes: Optional[str] = None,
+    history_of_present_illness: Optional[str] = None,
+    past_medical_history: Optional[str] = None,
+    family_history: Optional[str] = None,  # SOAP-chart only
+    social_history: Optional[str] = None,  # SOAP-chart only
+    family_and_social_history: Optional[str] = None,  # non-SOAP-chart only
+    diets: Optional[str] = None,
+    life_style: Optional[str] = None,
+    instructions: Optional[str] = None,
+    symptoms: Optional[str] = None,  # non-SOAP-chart only
+    self_notes: Optional[str] = None,  # non-SOAP-chart only
+    follow_up_appointment: Optional[str] = None,  # non-SOAP-chart only
+    review_of_systems: Optional[str] = None,  # non-SOAP-chart only
+    condition_related_to: Optional[str] = None,  # non-SOAP-chart only
+    psychotherapy_notes: Optional[str] = None,  # non-SOAP-chart only
+
     # List action fields
     filter_by: Optional[Literal["Status.Signed", "Status.Unsigned", "Status.All"]] = None,
     start_date: Optional[date] = None,
@@ -237,11 +302,18 @@ async def manageEncounter(
 
     For updating encounters with template data:
     - action="update" with chief_complaint always saved as narrative fallback
-    - template_ids: comma-separated IDs of templates to attach to the encounter
-    - entries: JSON array string of populated template entries, e.g. '[{"entry_id":"123","answer":"text"}]'
+    - template_ids: comma-separated IDs of templates to attach to the encounter (SOAP-chart only)
+    - entries: JSON array string of populated template entries, e.g. '[{"entry_id":"123","answer":"text"}]' (SOAP-chart only)
     - Templates are attached first, then entries + chief_complaints saved together
     - entry_id values must come from getPracticeInfo(info_type='template_details') — hallucinated IDs are dropped client-side
-    
+
+    For writing encounter-note sections with action="update":
+    - The encounter's chart_type is auto-detected; if it can't be determined, it defaults to SOAP
+    - Shared fields (any chart type): physical_examination, assessment_notes, treatment_notes, history_of_present_illness, past_medical_history, diets, life_style, instructions
+    - SOAP-chart only: template_ids, entries, family_history, social_history
+    - Non-SOAP-chart only (Comprehensive/Brief/Quick): family_and_social_history, symptoms, self_notes, follow_up_appointment, review_of_systems, condition_related_to, psychotherapy_notes
+    - Passing a field meant for the other chart type returns an error and saves nothing
+
     Recommended workflow:
     1. Create encounter: manageEncounter(patient_id, appointment_id, action="create") — or without appointment: manageEncounter(patient_id, provider_id, facility_id, encounter_date, action="create")
     2. Add clinical data using managePatientVitals(), managePatientDrugs(), managePatientDiagnoses()
@@ -704,6 +776,65 @@ async def manageEncounter(
                             "guidance": "To update an encounter, provide the encounter_id. Use action='review' first to verify encounter status."
                         }
 
+                    # Which chart type this encounter actually is decides both
+                    # which note-section fields are valid and which EHR endpoint
+                    # gets the free-text save (SOAP: /soap/encounters/{id};
+                    # Comprehensive/Brief/Quick: /patients/{patient_id}/encounters/
+                    # {encounter_id}/save — ChartsAPIHandler.saveSOAPNotes vs
+                    # ChartsBeanImpl.addOrUpdateEncounterNotes in charm-charmehr).
+                    # A failed or missing read defaults to SOAP: this tool's own
+                    # action="create" always makes a SOAP chart, so that's the
+                    # right default when the type can't be determined.
+                    chart_type = None
+                    try:
+                        chart_type_response = await client.get("/encounters", params={"patient_id": patient_id})
+                        for enc in (chart_type_response.get("encounters") or []):
+                            if enc.get("encounter_id") == encounter_id:
+                                chart_type = enc.get("chart_type")
+                                break
+                    except Exception as e:
+                        logger.warning(f"Could not determine chart_type for encounter {encounter_id}: {e}")
+                    is_soap_chart = not chart_type or str(chart_type).upper() == "SOAP"
+
+                    # SOAP-only and non-SOAP-only fields are mutually exclusive —
+                    # reject before attaching or saving anything, rather than
+                    # silently dropping the field or sending it to an endpoint
+                    # that doesn't recognize it.
+                    soap_only_fields = {
+                        "template_ids": template_ids,
+                        "entries": entries,
+                        "family_history": family_history,
+                        "social_history": social_history,
+                    }
+                    non_soap_only_fields = {
+                        "family_and_social_history": family_and_social_history,
+                        "symptoms": symptoms,
+                        "self_notes": self_notes,
+                        "follow_up_appointment": follow_up_appointment,
+                        "review_of_systems": review_of_systems,
+                        "condition_related_to": condition_related_to,
+                        "psychotherapy_notes": psychotherapy_notes,
+                    }
+                    if not is_soap_chart:
+                        rejected = [name for name, value in soap_only_fields.items() if value]
+                        if rejected:
+                            guidance = (
+                                "Use family_and_social_history instead of family_history/social_history on a non-SOAP chart."
+                                if ("family_history" in rejected or "social_history" in rejected)
+                                else "These fields only apply to SOAP-chart encounters."
+                            )
+                            return {
+                                "error": f"{', '.join(rejected)} can only be used on a SOAP-chart encounter; this encounter is a {chart_type} chart.",
+                                "guidance": guidance,
+                            }
+                    else:
+                        rejected = [name for name, value in non_soap_only_fields.items() if value]
+                        if rejected:
+                            return {
+                                "error": f"{', '.join(rejected)} can only be used on a non-SOAP-chart encounter; this encounter is a SOAP chart.",
+                                "guidance": "These fields only apply to non-SOAP-chart (Comprehensive/Brief/Quick) encounters.",
+                            }
+
                     # Step 1: Attach templates (must happen before saving entries,
                     # since entries reference entry_ids that belong to attached templates)
                     # Templates may already be here: CharmHealth attaches a visit
@@ -764,12 +895,54 @@ async def manageEncounter(
                             live_ids.add(template_id)  # a repeat later in the same call is skipped too
                             position += 1
 
-                    # Step 2: Save chief_complaints narrative + template entries together
+                    # Step 2: Save chief_complaints narrative + note sections (+
+                    # template entries, on a SOAP chart) together
                     update_data = {}
                     if chief_complaint:
                         update_data["chief_complaints"] = chief_complaint
-                    if entries:
-                        update_data["entries"] = entries
+                    if is_soap_chart:
+                        if entries:
+                            update_data["entries"] = entries
+                        soap_note_values = {
+                            "physical_examination": physical_examination,
+                            "assessment_notes": assessment_notes,
+                            "treatment_notes": treatment_notes,
+                            "history_of_present_illness": history_of_present_illness,
+                            "past_medical_history": past_medical_history,
+                            "family_history": family_history,
+                            "social_history": social_history,
+                            "diets": diets,
+                            "life_style": life_style,
+                            "instructions": instructions,
+                        }
+                        for param_name, write_key in _SOAP_NOTE_WRITE_KEYS.items():
+                            value = soap_note_values[param_name]
+                            if value:
+                                update_data[write_key] = value
+                        save_url = f"/soap/encounters/{encounter_id}"
+                    else:
+                        clinical_note_values = {
+                            "physical_examination": physical_examination,
+                            "assessment_notes": assessment_notes,
+                            "treatment_notes": treatment_notes,
+                            "history_of_present_illness": history_of_present_illness,
+                            "past_medical_history": past_medical_history,
+                            "family_and_social_history": family_and_social_history,
+                            "diets": diets,
+                            "life_style": life_style,
+                            "instructions": instructions,
+                            "symptoms": symptoms,
+                            "self_notes": self_notes,
+                            "follow_up_appointment": follow_up_appointment,
+                            "review_of_systems": review_of_systems,
+                            "condition_related_to": condition_related_to,
+                            "psychotherapy_notes": psychotherapy_notes,
+                        }
+                        for param_name, write_key in _CLINICAL_NOTE_WRITE_KEYS.items():
+                            value = clinical_note_values[param_name]
+                            if value:
+                                update_data[write_key] = value
+                        save_url = f"/patients/{patient_id}/encounters/{encounter_id}/save"
 
                     attach_results = {}
                     if templates_attached:
@@ -784,7 +957,7 @@ async def manageEncounter(
                     # reported the whole call as failed — discarding templates that
                     # had in fact attached.
                     if update_data:
-                        update_response = await client.post(f"/soap/encounters/{encounter_id}", data=update_data)
+                        update_response = await client.post(save_url, data=update_data)
                         if update_response.get("code") != "0":
                             return {
                                 "error": "Failed to update encounter",
