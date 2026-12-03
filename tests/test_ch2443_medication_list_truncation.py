@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from fastmcp.exceptions import ToolError
 
 from common.utils import set_list_truncated
 from tools import clinical_data
@@ -308,3 +309,137 @@ async def test_truncated_guidance_includes_dedupe_advice(monkeypatch) -> None:
 
     assert "dedupe" in result["guidance"].lower()
     assert "patient_medication_id" in result["guidance"]
+
+
+# ---------------------------------------------------------------------------
+# PR review finding: update/discontinue only ever fetched page 1 of
+# medications when looking up a record by id, so a medication the caller just
+# found via action="list" page=2+ came back "not found". _find_medication_by_id
+# must walk pages until it finds the record or the EHR says there are no more.
+# ---------------------------------------------------------------------------
+
+class _PagedFakeAPIClient:
+    """GET response depends on the `page` param — plain _FakeAPIClient (one
+    canned response per endpoint, params ignored) can't simulate paging."""
+
+    def __init__(self, pages, put_responses=None):
+        self._pages = pages  # {endpoint: {page_number: response_dict}}
+        self._put = put_responses or {}
+        self.get_calls: list[tuple[str, dict | None]] = []
+        self.put_calls: list[tuple[str, object]] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def get(self, endpoint, params=None):
+        self.get_calls.append((endpoint, params))
+        page = (params or {}).get("page", 1)
+        return self._pages.get(endpoint, {}).get(page, {})
+
+    async def put(self, endpoint, data=None, params=None):
+        self.put_calls.append((endpoint, data))
+        return self._put.get(endpoint, {})
+
+
+def _paged_patch_client(monkeypatch, fake_client) -> None:
+    monkeypatch.setattr(clinical_data, "CharmHealthAPIClient", lambda **kwargs: fake_client)
+
+
+@pytest.mark.asyncio
+async def test_find_medication_by_id_walks_pages_until_found():
+    fake = _PagedFakeAPIClient(pages={
+        "/patients/p1/medications": {
+            1: {"medications": [{"patient_medication_id": "other"}], "page_context": {"has_more_page": "true"}},
+            2: {"medications": [{"patient_medication_id": "target", "directions": "old"}], "page_context": {"has_more_page": "false"}},
+        },
+    })
+
+    match = await clinical_data._find_medication_by_id(fake, "p1", "target")
+
+    assert match == {"patient_medication_id": "target", "directions": "old"}
+    assert [p.get("page", 1) for _, p in fake.get_calls] == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_find_medication_by_id_stops_when_api_reports_no_more_pages():
+    fake = _PagedFakeAPIClient(pages={
+        "/patients/p1/medications": {
+            1: {"medications": [{"patient_medication_id": "other"}], "page_context": {"has_more_page": "false"}},
+        },
+    })
+
+    match = await clinical_data._find_medication_by_id(fake, "p1", "target")
+
+    assert match is None
+    assert len(fake.get_calls) == 1  # never asked for page 2 — has_more_page was false
+
+
+@pytest.mark.asyncio
+async def test_update_finds_and_updates_a_medication_on_page_2(monkeypatch) -> None:
+    fake = _PagedFakeAPIClient(
+        pages={
+            "/patients/p1/medications": {
+                1: {"medications": [{"patient_medication_id": "other"}], "page_context": {"has_more_page": "true"}},
+                2: {"medications": [{"patient_medication_id": "m2", "directions": "old", "dispense": "30", "refills": "0"}],
+                    "page_context": {"has_more_page": "false"}},
+            },
+        },
+        put_responses={"/patients/p1/medications/m2": {"medications": [{"patient_medication_id": "m2"}]}},
+    )
+    _paged_patch_client(monkeypatch, fake)
+
+    result = await clinical_data.managePatientDrugs(
+        action="update", patient_id="p1", substance_type="medication",
+        record_id="m2", directions="new directions",
+    )
+
+    assert "error" not in result
+    endpoint, sent_data = fake.put_calls[0]
+    assert endpoint == "/patients/p1/medications/m2"
+    assert sent_data["directions"] == "new directions"
+
+
+@pytest.mark.asyncio
+async def test_discontinue_finds_and_discontinues_a_medication_on_page_2(monkeypatch) -> None:
+    fake = _PagedFakeAPIClient(
+        pages={
+            "/patients/p1/medications": {
+                1: {"medications": [{"patient_medication_id": "other"}], "page_context": {"has_more_page": "true"}},
+                2: {"medications": [{"patient_medication_id": "m2", "directions": "take daily", "dispense": "30", "refills": "0"}],
+                    "page_context": {"has_more_page": "false"}},
+            },
+        },
+        put_responses={"/patients/p1/medications/m2": {"medications": [{"patient_medication_id": "m2"}]}},
+    )
+    _paged_patch_client(monkeypatch, fake)
+
+    result = await clinical_data.managePatientDrugs(
+        action="discontinue", patient_id="p1", substance_type="medication", record_id="m2",
+    )
+
+    assert "error" not in result
+    endpoint, sent_data = fake.put_calls[0]
+    assert endpoint == "/patients/p1/medications/m2"
+    assert sent_data["is_active"] is False
+
+
+@pytest.mark.asyncio
+async def test_update_still_reports_not_found_after_exhausting_all_pages(monkeypatch) -> None:
+    fake = _PagedFakeAPIClient(pages={
+        "/patients/p1/medications": {
+            1: {"medications": [{"patient_medication_id": "other"}], "page_context": {"has_more_page": "false"}},
+        },
+    })
+    _paged_patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="update", patient_id="p1", substance_type="medication",
+            record_id="does-not-exist", directions="x",
+        )
+
+    assert json.loads(str(exc_info.value))["error"] == "Medication record does-not-exist not found"
+    assert fake.put_calls == []
