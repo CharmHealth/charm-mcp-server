@@ -378,6 +378,44 @@ def _normalize_drug_enum(value: Optional[str], valid_values: tuple, field_name: 
     raise ValueError(f"{field_name}='{value}' is not a valid CharmHealth catalog value")
 
 
+# CH-2443 made it possible to reach a medication on page 2+ via action="list",
+# but update/discontinue below only ever fetched page 1 (50 rows) when looking
+# up a record by id — a medication the caller just found via page=2 would
+# come back "not found" here. Walks pages until the id turns up or the EHR
+# reports no more (page_context.has_more_page), per-call, same as the list
+# action's own truncation check. max_pages caps it at 1,000 rows so a bad
+# record_id can't spin forever; no real patient has anywhere near that many
+# medications, so the cap should never actually bind.
+#
+# Each page's GET is checked with get_error_response() (CH-2081) before its
+# rows are searched — a failed page must stop the walk and surface the error,
+# not be read as "this page had no match, keep paging" or "no more pages".
+async def _find_medication_by_id(
+    client: CharmHealthAPIClient,
+    patient_id: str,
+    record_id: str,
+    *,
+    verify_guidance: Optional[str] = None,
+    max_pages: int = 20,
+) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Returns (medication, error). When error is not None, return it immediately."""
+    page = 1
+    while page <= max_pages:
+        resp = await client.get(f"/patients/{patient_id}/medications", params={"page": page})
+        if (err := get_error_response(resp, "medication", record_id, verify_guidance=verify_guidance)):
+            return None, err
+        meds = resp.get("medications", [])
+        match = next((m for m in meds if str(m.get("patient_medication_id")) == str(record_id)), None)
+        if match:
+            return match, None
+        page_context = resp.get("page_context") or {}
+        has_more = str(page_context.get("has_more_page", "")).strip().lower() == "true"
+        if not has_more:
+            return None, None
+        page += 1
+    return None, None
+
+
 @clinical_data_mcp.tool(app=True)
 @with_tool_metrics()
 async def managePatientDrugs(
@@ -772,18 +810,16 @@ async def managePatientDrugs(
                         }
 
                     if substance_type == "medication":
-                        # GET current record to preserve required fields the API mandates on every PUT
-                        current_resp = await client.get(f"/patients/{patient_id}/medications")
-                        if (err := get_error_response(
-                            current_resp, "medication", record_id,
+                        # GET current record to preserve required fields the API mandates on
+                        # every PUT. Walks every page, not just the first — action="list" can
+                        # point a caller at a record on page 2+ (CH-2443), and this lookup must
+                        # be able to find it too.
+                        current_med, lookup_error = await _find_medication_by_id(
+                            client, patient_id, record_id,
                             verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad medication record_id. Verify the patient_id with findPatients(), then action='list' to recheck the medication.",
-                        )):
-                            return err
-                        current_meds = current_resp.get("medications", [])
-                        current_med = next(
-                            (m for m in current_meds if str(m.get("patient_medication_id")) == str(record_id)),
-                            None,
                         )
+                        if lookup_error:
+                            return lookup_error
                         if not current_med:
                             return {
                                 "error": f"Medication record {record_id} not found",
@@ -878,18 +914,16 @@ async def managePatientDrugs(
                         }
 
                     if substance_type == "medication":
-                        # GET current record to preserve required fields the API mandates on every PUT
-                        current_resp = await client.get(f"/patients/{patient_id}/medications")
-                        if (err := get_error_response(
-                            current_resp, "medication", record_id,
+                        # GET current record to preserve required fields the API mandates on
+                        # every PUT. Walks every page, not just the first — action="list" can
+                        # point a caller at a record on page 2+ (CH-2443), and this lookup must
+                        # be able to find it too.
+                        current_med, lookup_error = await _find_medication_by_id(
+                            client, patient_id, record_id,
                             verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad medication record_id. Verify the patient_id with findPatients(), then action='list' to recheck the medication.",
-                        )):
-                            return err
-                        current_meds = current_resp.get("medications", [])
-                        current_med = next(
-                            (m for m in current_meds if str(m.get("patient_medication_id")) == str(record_id)),
-                            None,
                         )
+                        if lookup_error:
+                            return lookup_error
                         if not current_med:
                             return {
                                 "error": f"Medication record {record_id} not found",
