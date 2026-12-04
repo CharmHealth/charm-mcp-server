@@ -3,7 +3,7 @@ from common.auth import resolve_auth
 from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import date, timedelta
 from api import CharmHealthAPIClient
-from common.utils import strip_empty_values
+from common.utils import build_empty_page_guidance, build_truncation_warning, strip_empty_values
 import json
 import logging
 from telemetry import telemetry, with_tool_metrics
@@ -46,9 +46,14 @@ async def managePatientBilling(
     - "get_balance": Get a patient's current balance, including unapplied credit and a
       per-invoice breakdown (requires patient_id).
     - "list_invoices": List a patient's invoices (requires patient_id; optionally filter
-      by start_date, end_date, per_page, page).
+      by start_date, end_date, per_page, page). The EHR has no explicit "more pages
+      exist" signal for invoices — list_truncated is an inference (a full page may mean
+      more exist, not a guarantee) rather than a reported fact. per_page is capped at 100
+      server-side.
     - "get_receipts": List a patient's receipts/payments on file (requires patient_id;
-      optionally filter by start_date, end_date, per_page, page).
+      optionally filter by start_date, end_date, page). per_page has no effect here — the
+      EHR hardcodes 100 receipts per page. Same list_truncated inference caveat as
+      list_invoices.
     - "send_balance_reminder": Send the patient a reminder about their outstanding
       balance (requires patient_id). This is a mutation — expect it to be gated for
       confirmation before it sends. send_via picks the delivery channel — "email"
@@ -117,6 +122,16 @@ async def managePatientBilling(
                     # null-safe fallback, so omitting either throws "Mandatory parameters
                     # missing" before any results come back. Defaulting to the trailing year
                     # matches the API's own default assumption (limit_one_year=true).
+                    #
+                    # CH-2315: the route (APIRequestByGet.xml:1191-1207) does NOT declare
+                    # page/per_page at all — its real paging params are start_index (1-based
+                    # row offset) and count (page size, server-capped at 100,
+                    # InvoicesAPI.java noOfObjects). Sending page/per_page as query params
+                    # (as this code did before) is silently dropped by the route — page=2
+                    # was a no-op that always returned the same first page. Translate here so
+                    # the tool's own page/per_page interface (consistent with every other
+                    # CH-2315 call site) actually reaches the EHR as start_index/count.
+                    effective_per_page = min(per_page, 100) if per_page else 100
                     params: Dict[str, Any] = {
                         "patient_id": patient_id,
                         "from_date": (start_date or date.today() - timedelta(days=365)).isoformat(),
@@ -125,9 +140,9 @@ async def managePatientBilling(
                     if facility_id:
                         params["facility_id"] = facility_id
                     if per_page:
-                        params["per_page"] = per_page
+                        params["count"] = effective_per_page
                     if page:
-                        params["page"] = page
+                        params["start_index"] = (page - 1) * effective_per_page + 1
 
                     # InvoicesAPI.fetchInvoices returns a bare JSON array, not
                     # {"invoices": [...]} — response.get(...) would crash with
@@ -143,13 +158,34 @@ async def managePatientBilling(
                     invoices = response if isinstance(response, list) else []
                     result: Dict[str, Any] = {"invoices": invoices, "total_count": len(invoices)}
 
+                    # No page_context here — fetchInvoices returns the bare array and
+                    # nothing else, so there is no EHR-reported completion signal to
+                    # pass through (set_list_truncated()/page_has_more() assume a
+                    # page_context this endpoint never sends; not used here for that
+                    # reason). list_truncated is therefore INFERRED, not reported: a
+                    # full page (== what was asked for) means more MAY exist, not that
+                    # they definitely do — the classic ambiguity of offset pagination
+                    # with no total count. Documented rather than silently approximated.
+                    api_has_more = len(invoices) > 0 and len(invoices) >= effective_per_page
+                    result["list_truncated"] = api_has_more
+
                     if invoices:
-                        result["guidance"] = (
-                            f"Found {len(invoices)} invoice(s) for this patient. "
-                            "Use send_balance_reminder to notify the patient. "
+                        guidance = (
+                            f"Showing {len(invoices)} invoice(s) on this page for this patient. "
+                            "Use send_balance_reminder to notify the patient."
                         )
+                        if api_has_more:
+                            guidance = build_truncation_warning(
+                                guidance, "invoices", api_has_more=True,
+                                limit_dropped=False, page=page,
+                            )
                     else:
-                        result["guidance"] = "No invoices found matching the filters."
+                        guidance = build_empty_page_guidance(
+                            "invoices", total_count=0, filtered_count=0, page=page,
+                            api_has_more=False, limit=None,
+                            none_documented_msg="No invoices found matching the filters.",
+                        )
+                    result["guidance"] = guidance
 
                     return strip_empty_values(result)
 
@@ -160,8 +196,15 @@ async def managePatientBilling(
                             "guidance": "Provide the patient_id to list their receipts."
                         }
 
-                    # Same real param names/requiredness as list_invoices — confirmed
-                    # against ReceiptsAPI.fetchReceipts's route definition.
+                    # Same real date-param names/requiredness as list_invoices. Paging
+                    # differs, though: ReceiptsAPI.fetchReceipts (confirmed against its
+                    # route def + bean signature) takes only start_index (1-based row
+                    # offset) — page size is hardcoded to 100 in the bean call itself,
+                    # with no count/per_page parameter declared at all. per_page is kept
+                    # in this tool's signature for consistency with list_invoices, but it
+                    # has NO effect here; sending it was always a no-op, same as the
+                    # page/per_page-as-query-params bug fixed in list_invoices above.
+                    RECEIPTS_PAGE_SIZE = 100
                     params = {
                         "patient_id": patient_id,
                         "from_date": (start_date or date.today() - timedelta(days=365)).isoformat(),
@@ -169,10 +212,8 @@ async def managePatientBilling(
                     }
                     if facility_id:
                         params["facility_id"] = facility_id
-                    if per_page:
-                        params["per_page"] = per_page
                     if page:
-                        params["page"] = page
+                        params["start_index"] = (page - 1) * RECEIPTS_PAGE_SIZE + 1
 
                     # ReceiptsAPI.fetchReceipts also returns a bare JSON array —
                     # same shape as /invoices, same crash risk.
@@ -185,10 +226,26 @@ async def managePatientBilling(
                     receipts = response if isinstance(response, list) else []
                     result = {"receipts": receipts, "total_count": len(receipts)}
 
+                    # Same inference caveat as list_invoices — no page_context, no
+                    # EHR-reported completion signal. A full page (== the hardcoded
+                    # 100-row size) means more MAY exist, not that they definitely do.
+                    api_has_more = len(receipts) > 0 and len(receipts) >= RECEIPTS_PAGE_SIZE
+                    result["list_truncated"] = api_has_more
+
                     if receipts:
-                        result["guidance"] = f"Found {len(receipts)} receipt(s) for this patient."
+                        guidance = f"Showing {len(receipts)} receipt(s) on this page for this patient."
+                        if api_has_more:
+                            guidance = build_truncation_warning(
+                                guidance, "receipts", api_has_more=True,
+                                limit_dropped=False, page=page,
+                            )
                     else:
-                        result["guidance"] = "No receipts found matching the filters."
+                        guidance = build_empty_page_guidance(
+                            "receipts", total_count=0, filtered_count=0, page=page,
+                            api_has_more=False, limit=None,
+                            none_documented_msg="No receipts found matching the filters.",
+                        )
+                    result["guidance"] = guidance
 
                     return strip_empty_values(result)
 
@@ -342,6 +399,14 @@ async def manageEncounterProcedures(
 
                     # GET /patients/{pid}/encounters/{eid}/procedures (InvoicesAPI.getCPTsForEncounter)
                     # — confirmed against APIRequestByGet.xml + InvoicesAPIUtil.fetchCPTsForEncounterInJSON.
+                    #
+                    # CH-2315: deliberately not paginated. getCPTsForEncounter takes only
+                    # patient_id/encounter_id — no page/count/range param exists in the route,
+                    # the bean, or getCPTsForEncounterSQ's underlying SelectQuery (no setRange()
+                    # call anywhere in that path, confirmed against InvoicesAPIUtil.java). One
+                    # encounter's billed procedures is inherently small and bounded, unlike a
+                    # growing patient-wide list — same bucket as managePatientVitals/
+                    # managePatientDiagnoses. No list_truncated here is correct, not a gap.
                     response = await client.get(f"/patients/{patient_id}/encounters/{encounter_id}/procedures")
                     if isinstance(response, dict) and response.get("error"):
                         return {

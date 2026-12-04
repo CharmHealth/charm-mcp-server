@@ -4,7 +4,12 @@ from common.app_views import app_result
 from typing import Optional, List, Dict, Any, Literal, TypedDict
 from datetime import date
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values
+from common.utils import (
+    build_params_from_locals,
+    page_has_more,
+    set_list_truncated,
+    strip_empty_values,
+)
 import logging
 from telemetry import telemetry, with_tool_metrics
 
@@ -369,10 +374,21 @@ async def getPracticeInfo(
                     result["facilities"] = facilities_response.get("facilities") or []
                     result["guidance"] = "Use facility IDs from this list when scheduling appointments or creating encounters. Each patient must be assigned to at least one facility."
                 case "providers":
-                    # Get providers (members with sign encounter privilege)
-                    providers_response = await client.get("/members", params={"privilege": "sign_encounter"})
+                    # Get providers (members with sign encounter privilege).
+                    # CH-2315: this case previously sent no per_page and never read
+                    # page_context at all, despite being cited in the original ticket as
+                    # the "already does this right" pattern — that pattern is actually
+                    # "providers_by_privilege" below, a separate case. per_page raised to
+                    # 100 to match that case, for the same reason: this feeds scheduling/
+                    # documentation decisions, not just a cosmetic count.
+                    providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 100})
                     result["providers"] = _add_provider_name(providers_response.get("members") or [])
-                    result["guidance"] = "Use provider IDs (member_id) from this list when scheduling appointments or documenting encounters. Only providers with 'sign_encounter' privilege can sign clinical documentation."
+                    result["provider_count"] = len(result["providers"])
+                    truncated = set_list_truncated(result, providers_response, returned=result["provider_count"])
+                    guidance = "Use provider IDs (member_id) from this list when scheduling appointments or documenting encounters. Only providers with 'sign_encounter' privilege can sign clinical documentation."
+                    if truncated:
+                        guidance += " WARNING: this list is truncated — more providers exist than are shown here. The practice has more than 100 members with this privilege; pagination isn't fully implemented for this info_type yet."
+                    result["guidance"] = guidance
                 case "vitals":
                     vitals_response = await client.get("/vitals/metrics")
                     result["available_vitals"] = vitals_response.get("vitals") or []
@@ -383,9 +399,16 @@ async def getPracticeInfo(
                     result["facilities"] = facilities_response.get("facilities") or []
                     result["facility_count"] = len(result["facilities"])
 
-                    providers_response = await client.get("/members", params={"privilege": "sign_encounter"})
+                    # CH-2315: same per_page/page_context gap as the standalone "providers"
+                    # case above — this fetch never read page_context either.
+                    providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 100})
                     result["providers"] = _add_provider_name(providers_response.get("members") or [])
                     result["provider_count"] = len(result["providers"])
+                    # Reflects the providers section only — overview aggregates several
+                    # independent lists (facilities, vitals, templates), and only
+                    # providers is known to paginate here. Named plainly in the guidance
+                    # so it isn't read as covering the other sections too.
+                    providers_truncated = set_list_truncated(result, providers_response, returned=result["provider_count"])
 
                     vitals_response = await client.get("/vitals/metrics")
                     result["available_vitals"] = vitals_response.get("vitals") or []
@@ -400,7 +423,10 @@ async def getPracticeInfo(
                         result["templates"] = []
                         result["template_count"] = 0
 
-                    result["guidance"] = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
+                    guidance = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
+                    if providers_truncated:
+                        guidance += " WARNING: the providers section above is truncated — more providers exist than are shown. Use info_type='providers' or 'providers_by_privilege' for that list on its own."
+                    result["guidance"] = guidance
 
                 case "templates":
                     templates_response = await client.get("/templates", params={"template_filter": "all_templates", "per_page": 100})
