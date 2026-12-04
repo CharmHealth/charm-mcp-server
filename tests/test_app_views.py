@@ -668,6 +668,132 @@ def test_note_list_shows_a_truncation_banner_when_flagged() -> None:
 
     assert "More notes exist" in blob
 
+
+# CH-2315: appointment_list_view didn't get the CH-2443/CH-2444 banner treatment
+# either — same reasoning, a different widget. One check per return shape
+# (single-day table, multi-day sections) since the banner is applied after
+# the shape is decided.
+
+def test_appointment_list_shows_a_truncation_banner_when_flagged_single_day() -> None:
+    blob = json.dumps(
+        app_result(
+            {"appointments": [{"appointment_id": "a1", "appointment_date": "2026-09-10 09:00:00"}],
+             "list_truncated": True},
+            "appointment_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More appointments exist" in blob
+    assert "not the complete schedule" in blob
+
+
+def test_appointment_list_shows_a_truncation_banner_when_flagged_multi_day() -> None:
+    blob = json.dumps(
+        app_result(
+            {"appointments": [
+                {"appointment_id": "a1", "appointment_date": "2026-09-10 09:00:00"},
+                {"appointment_id": "a2", "appointment_date": "2026-09-11 09:00:00"},
+            ], "list_truncated": True},
+            "appointment_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More appointments exist" in blob
+
+
+def test_appointment_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"appointments": [{"appointment_id": "a1", "appointment_date": "2026-09-10 09:00:00"}],
+             "list_truncated": False},
+            "appointment_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More appointments exist" not in blob
+
+
+def test_encounter_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [{"encounter_id": "e1", "patient_name": "Stan R."}],
+             "list_truncated": True},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More encounters exist" in blob
+
+
+def test_encounter_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [{"encounter_id": "e1", "patient_name": "Stan R."}],
+             "list_truncated": False},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More encounters exist" not in blob
+
+
+def test_task_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [{"task_id": "t1", "task": "Call patient"}],
+             "list_truncated": True},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More tasks exist" in blob
+
+
+def test_task_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [{"task_id": "t1", "task": "Call patient"}],
+             "list_truncated": False},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More tasks exist" not in blob
+
+
+def test_lab_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [{"group_id": "g1", "test_name": "TSH"}],
+             "list_truncated": True},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More lab results exist" in blob
+
+
+def test_lab_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [{"group_id": "g1", "test_name": "TSH"}],
+             "list_truncated": False},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More lab results exist" not in blob
+
+
 # Vibhu's PR #47 review: the list widgets showed "No known allergies
 # recorded." (etc.) even when a filter or paging emptied the page, sometimes
 # right under the "More allergies exist" banner — contradictory messaging.

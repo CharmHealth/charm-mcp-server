@@ -3,7 +3,14 @@ from common.auth import resolve_auth
 from typing import Optional, List, Dict, Any, Literal, TypedDict
 from datetime import date
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values
+from common.utils import (
+    build_empty_page_guidance,
+    build_params_from_locals,
+    build_truncation_warning,
+    page_has_more,
+    set_list_truncated,
+    strip_empty_values,
+)
 from common.filtering import filter_items
 from common.app_views import app_result
 import logging
@@ -99,6 +106,8 @@ async def manageAppointments(
     facility_ids: Optional[str] = None,  # Comma-separated
     member_ids: Optional[str] = None,   # Comma-separated
     status_ids: Optional[str] = None,   # Comma-separated
+    page: Optional[int] = None,
+    per_page: Optional[int] = None,
 
     # Additional list filters (applied client-side after fetching)
     status_filter: Optional[str] = None,
@@ -138,7 +147,14 @@ async def manageAppointments(
     For double booking: Use provider_double_booking="allow" or resource_double_booking="allow" to override checks
     For cancellation: Use delete_type "Current" for single appointment or "Entire" for recurring series
 
-    List filters (applied after fetching all appointments in the date range):
+    - page / per_page: the EHR paginates appointments server-side. An appointment list
+      result carries list_truncated — when it is true the date range has MORE
+      appointments than the ones returned, and the counts in the guidance describe this
+      page, NOT the full range. Pass page=2, page=3, ... to read the rest before treating
+      a schedule as complete (e.g. before telling someone a provider or facility is free).
+      per_page raises the page size.
+
+    List filters (applied to the page fetched, not the full date range):
     - status_filter: e.g., status_filter="Confirmed"
     - provider_filter: provider_id or provider_name substring (e.g., provider_filter="12345" or provider_filter="Smith")
     - mode_filter: e.g., mode_filter="Video Consult"
@@ -353,7 +369,11 @@ async def manageAppointments(
                         params["member_ids"] = member_ids
                     if status_ids:
                         params["status_ids"] = status_ids
-                    
+                    if page is not None:
+                        params["page"] = page
+                    if per_page is not None:
+                        params["per_page"] = per_page
+
                     response = await client.get("/appointments", params=params)
 
                     appts = response.get("appointments") or []
@@ -395,11 +415,27 @@ async def manageAppointments(
                     response["total_count"] = total_count
                     response["filtered_count"] = filtered["filtered_count"]
 
-                    if response.get("appointments"):
-                        response["guidance"] = (
-                            f"Found {total_count} appointments in the specified date range; {filtered['filtered_count']} match the provided filters."
+                    appt_count = len(response["appointments"])
+                    # Computed unconditionally so list_truncated is always present,
+                    # even on an empty page (CH-2444 review).
+                    truncated = set_list_truncated(
+                        response, response, returned=appt_count, fetched=filtered["filtered_count"],
+                    )
+                    _api_has_more = page_has_more(response)
+                    _limit_dropped = filtered["filtered_count"] > appt_count
+
+                    if appt_count > 0:
+                        guidance = (
+                            f"Showing {total_count} appointments on this page in the specified date range;"
+                            f" {filtered['filtered_count']} match the provided filters."
                             " Use action='reschedule' or action='cancel' to modify appointments."
                         )
+                        if truncated:
+                            guidance = build_truncation_warning(
+                                guidance, "appointments", api_has_more=_api_has_more,
+                                limit_dropped=_limit_dropped, page=page,
+                            )
+                        response["guidance"] = guidance
                     else:
                         # A facility id this practice does not have is *accepted*
                         # by the API — it answers 200 with an empty list rather
@@ -411,8 +447,17 @@ async def manageAppointments(
                         # Say so in the guidance rather than raising: an empty
                         # schedule is a legitimate answer, and turning it into an
                         # error would break the common case to catch the rare one.
-                        response["guidance"] = _empty_result_guidance(
+                        # Still routed through build_empty_page_guidance() so "past
+                        # the last page" and "filters zeroed an otherwise non-empty
+                        # page" read correctly too, not just "no appointments".
+                        none_documented_msg = _empty_result_guidance(
                             await _known_facilities(client), facility_ids
+                        )
+                        response["guidance"] = build_empty_page_guidance(
+                            "appointments", total_count=total_count,
+                            filtered_count=filtered["filtered_count"], page=page,
+                            api_has_more=_api_has_more, limit=limit,
+                            none_documented_msg=none_documented_msg,
                         )
 
                     return app_result(strip_empty_values(response), "appointment_list")
