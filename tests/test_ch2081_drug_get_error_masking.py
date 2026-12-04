@@ -312,3 +312,25 @@ async def test_get_error_response_gives_different_advice_for_4xx_vs_5xx():
 
     network_error = get_error_response({"error": "Request failed: connection reset"}, "medication", "m1")
     assert "likely temporary" in network_error["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_update_medication_4xx_guidance_points_at_patient_id_not_record_id(monkeypatch) -> None:
+    """These GETs are keyed by patient_id (/patients/{patient_id}/medications),
+    not record_id -- a 4xx here almost always means a bad patient_id. The
+    call site's verify_guidance override must make it through end-to-end,
+    not just the default generic wording in get_error_response() itself."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {"error": "HTTP 404: Not Found"},
+    })
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="update", patient_id="p1", substance_type="medication",
+            record_id="m1", directions="Take 2 tablets daily",
+        )
+
+    message = str(exc_info.value)
+    assert "bad patient_id" in message
+    assert "findPatients()" in message

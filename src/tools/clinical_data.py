@@ -702,7 +702,10 @@ async def managePatientDrugs(
                     if substance_type == "medication":
                         # GET current record to preserve required fields the API mandates on every PUT
                         current_resp = await client.get(f"/patients/{patient_id}/medications")
-                        if (err := get_error_response(current_resp, "medication", record_id)):
+                        if (err := get_error_response(
+                            current_resp, "medication", record_id,
+                            verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad medication record_id. Verify the patient_id with findPatients(), then action='list' to recheck the medication.",
+                        )):
                             return err
                         current_meds = current_resp.get("medications", [])
                         current_med = next(
@@ -750,7 +753,10 @@ async def managePatientDrugs(
                     else:
                         # GET current supplement to carry supplement_name — API rejects the PUT without it
                         current_resp = await client.get(f"/patients/{patient_id}/supplements")
-                        if (err := get_error_response(current_resp, "supplement", record_id)):
+                        if (err := get_error_response(
+                            current_resp, "supplement", record_id,
+                            verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad supplement record_id. Verify the patient_id with findPatients(), then action='list' to recheck the supplement.",
+                        )):
                             return err
                         current_supps = current_resp.get("supplements", [])
                         current_supp = next(
@@ -802,7 +808,10 @@ async def managePatientDrugs(
                     if substance_type == "medication":
                         # GET current record to preserve required fields the API mandates on every PUT
                         current_resp = await client.get(f"/patients/{patient_id}/medications")
-                        if (err := get_error_response(current_resp, "medication", record_id)):
+                        if (err := get_error_response(
+                            current_resp, "medication", record_id,
+                            verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad medication record_id. Verify the patient_id with findPatients(), then action='list' to recheck the medication.",
+                        )):
                             return err
                         current_meds = current_resp.get("medications", [])
                         current_med = next(
@@ -834,7 +843,10 @@ async def managePatientDrugs(
                     else:
                         # GET current supplement to carry supplement_name — API rejects the PUT without it
                         current_resp = await client.get(f"/patients/{patient_id}/supplements")
-                        if (err := get_error_response(current_resp, "supplement", record_id)):
+                        if (err := get_error_response(
+                            current_resp, "supplement", record_id,
+                            verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad supplement record_id. Verify the patient_id with findPatients(), then action='list' to recheck the supplement.",
+                        )):
                             return err
                         current_supps = current_resp.get("supplements", [])
                         current_supp = next(
