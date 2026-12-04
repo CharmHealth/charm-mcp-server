@@ -782,19 +782,67 @@ async def manageEncounter(
                     # Comprehensive/Brief/Quick: /patients/{patient_id}/encounters/
                     # {encounter_id}/save — ChartsAPIHandler.saveSOAPNotes vs
                     # ChartsBeanImpl.addOrUpdateEncounterNotes in charm-charmehr).
-                    # A failed or missing read defaults to SOAP: this tool's own
-                    # action="create" always makes a SOAP chart, so that's the
-                    # right default when the type can't be determined.
+                    # GET /encounters is paginated (see action="list" above), so a
+                    # single default-page read can miss the target encounter
+                    # entirely — page through until it's found or pages run out,
+                    # rather than treating "not on this page" as "confirmed SOAP".
                     chart_type = None
+                    chart_type_known = False
                     try:
-                        chart_type_response = await client.get("/encounters", params={"patient_id": patient_id})
-                        for enc in (chart_type_response.get("encounters") or []):
-                            if enc.get("encounter_id") == encounter_id:
-                                chart_type = enc.get("chart_type")
+                        page = 1
+                        while page <= 20:  # bounded: a long patient history must not hang this call
+                            chart_type_response = await client.get("/encounters", params={
+                                "patient_id": patient_id, "per_page": 100, "page": page,
+                            })
+                            if not isinstance(chart_type_response, dict) or chart_type_response.get("error"):
                                 break
+                            for enc in (chart_type_response.get("encounters") or []):
+                                if enc.get("encounter_id") == encounter_id:
+                                    chart_type = enc.get("chart_type")
+                                    chart_type_known = True
+                                    break
+                            if chart_type_known:
+                                break
+                            has_more = str((chart_type_response.get("page_context") or {}).get("has_more_page", "")).lower() == "true"
+                            if not has_more:
+                                break
+                            page += 1
                     except Exception as e:
                         logger.warning(f"Could not determine chart_type for encounter {encounter_id}: {e}")
-                    is_soap_chart = not chart_type or str(chart_type).upper() == "SOAP"
+                    chart_type_known = chart_type_known and bool(chart_type)
+
+                    # Every new note-section field needs a confirmed chart_type to
+                    # route and validate correctly. template_ids/entries/
+                    # chief_complaint don't — they always went to the SOAP endpoint
+                    # on the base branch regardless of actual chart_type — so an
+                    # unconfirmed chart_type only blocks a call using a new field;
+                    # a template/chief_complaint-only call keeps defaulting to
+                    # SOAP, preserving that pre-existing behavior.
+                    note_field_values = {
+                        "physical_examination": physical_examination,
+                        "assessment_notes": assessment_notes,
+                        "treatment_notes": treatment_notes,
+                        "history_of_present_illness": history_of_present_illness,
+                        "past_medical_history": past_medical_history,
+                        "family_history": family_history,
+                        "social_history": social_history,
+                        "family_and_social_history": family_and_social_history,
+                        "diets": diets,
+                        "life_style": life_style,
+                        "instructions": instructions,
+                        "symptoms": symptoms,
+                        "self_notes": self_notes,
+                        "follow_up_appointment": follow_up_appointment,
+                        "review_of_systems": review_of_systems,
+                        "condition_related_to": condition_related_to,
+                        "psychotherapy_notes": psychotherapy_notes,
+                    }
+                    if not chart_type_known and any(note_field_values.values()):
+                        return {
+                            "error": "Could not confirm this encounter's chart_type, so these note-section fields can't be routed safely.",
+                            "guidance": "Retry action='update' — free-text note sections need a confirmed SOAP vs non-SOAP chart_type before they can be saved. template_ids, entries and chief_complaint alone don't require this and can still be sent.",
+                        }
+                    is_soap_chart = (not chart_type_known) or str(chart_type).upper() == "SOAP"
 
                     # SOAP-only and non-SOAP-only fields are mutually exclusive —
                     # reject before attaching or saving anything, rather than
