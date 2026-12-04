@@ -12,7 +12,7 @@ class VitalEntry(BaseModel):
     vital_value: str = Field(description="The vital value")
     vital_unit: str = Field(default="", description="Unit of measurement (e.g., 'ft', 'ins', 'lbs', 'mmHg')")
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values
+from common.utils import build_params_from_locals, set_list_truncated, strip_empty_values
 from common.filtering import filter_items
 import logging
 import re
@@ -372,6 +372,32 @@ def _normalize_drug_enum(value: Optional[str], valid_values: tuple, field_name: 
     raise ValueError(f"{field_name}='{value}' is not a valid CharmHealth catalog value")
 
 
+# CH-2443 made it possible to reach a medication on page 2+ via action="list",
+# but update/discontinue below only ever fetched page 1 (50 rows) when looking
+# up a record by id — a medication the caller just found via page=2 would
+# come back "not found" here. Walks pages until the id turns up or the EHR
+# reports no more (page_context.has_more_page), per-call, same as the list
+# action's own truncation check. max_pages caps it at 1,000 rows so a bad
+# record_id can't spin forever; no real patient has anywhere near that many
+# medications, so the cap should never actually bind.
+async def _find_medication_by_id(
+    client: CharmHealthAPIClient, patient_id: str, record_id: str, max_pages: int = 20
+) -> Optional[Dict[str, Any]]:
+    page = 1
+    while page <= max_pages:
+        resp = await client.get(f"/patients/{patient_id}/medications", params={"page": page})
+        meds = resp.get("medications", [])
+        match = next((m for m in meds if str(m.get("patient_medication_id")) == str(record_id)), None)
+        if match:
+            return match
+        page_context = resp.get("page_context") or {}
+        has_more = str(page_context.get("has_more_page", "")).strip().lower() == "true"
+        if not has_more:
+            return None
+        page += 1
+    return None
+
+
 @clinical_data_mcp.tool(app=True)
 @with_tool_metrics()
 async def managePatientDrugs(
@@ -409,7 +435,9 @@ async def managePatientDrugs(
     # List filters
     status_filter: Optional[Literal["active", "inactive"]] = None,
     limit: Optional[int] = None,
-    
+    page: Optional[int] = None,
+    per_page: Optional[int] = None,
+
     ctx: Context = None,
 ) -> Dict[str, Any]:
     """
@@ -438,6 +466,7 @@ async def managePatientDrugs(
     List filters:
     - status_filter: e.g., status_filter="active"
     - limit: e.g., limit=25
+    - page / per_page (medications only): the EHR paginates medications server-side at 50 rows per page by default. A medication list result carries list_truncated — when it is true the patient has MORE medications than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete medication list (e.g. interaction or duplicate-therapy checks). per_page raises the page size.
     For medications: Use clear directions like "Take 1 tablet by mouth twice daily with food". comments is NOT supported for medications (confirmed live — the API rejects it); it's silently dropped with a WARNING in guidance if provided. Use directions or managePatientNotes() instead.
     For supplements: Provide dosage as integer (e.g., 5) and use strength for units (e.g., "500mg")
     route/dose_form/dosage_unit must be one of CharmHealth's fixed catalog values (e.g. route="oral", dose_form="tablet", dosage_unit="mg") — invalid values are rejected before the API is called.
@@ -472,9 +501,27 @@ async def managePatientDrugs(
             match action:
                 case "list":
                     if substance_type in ["medication"]:
-                        response = await client.get(f"/patients/{patient_id}/medications")
+                        # /patients/{id}/medications paginates server-side, defaulting to
+                        # 50 rows per page, via a Range built by hand in
+                        # PatientsAPIUtil.fetchPatientMedications (PatientsAPIUtil.java:4904
+                        # in charm-charmehr) — it over-fetches one row and reports
+                        # page_context.has_more_page on every response. That is this
+                        # endpoint's OWN logic, not the generic ReportSelectQuery engine
+                        # driven by <PageContext> in APIRequestByGet.xml that allergies /
+                        # supplements / quicknotes / recalls go through: different defaults,
+                        # no shared row cap. Don't assume parity between the two.
+                        list_params: Dict[str, Any] = {}
+                        if page is not None:
+                            list_params["page"] = page
+                        if per_page is not None:
+                            list_params["per_page"] = per_page
+                        response = await client.get(f"/patients/{patient_id}/medications", params=list_params)
                         if response.get("medications"):
                             meds = response.get("medications", [])
+                            # The size of THIS PAGE, not the patient's medication total —
+                            # the EHR sends no grand total. Kept under its existing name for
+                            # wire compatibility; list_truncated below is what a caller
+                            # should branch on.
                             total_count = len(meds)
 
                             wrappers = []
@@ -492,10 +539,46 @@ async def managePatientDrugs(
                             response["filtered_count"] = filtered["filtered_count"]
 
                             active_meds = [med for med in response["medications"] if med.get("is_active")]
-                            response["guidance"] = (
-                                f"Patient has {total_count} total medications; {filtered['filtered_count']} match the provided filters"
-                                f" ({len(active_meds)} active in returned list). Check managePatientAllergies() before prescribing new drugs."
+                            truncated = set_list_truncated(
+                                response,
+                                response,
+                                returned=len(response["medications"]),
+                                fetched=filtered["filtered_count"],
                             )
+                            guidance = (
+                                f"Showing {total_count} medications on this page; {filtered['filtered_count']} match the provided filters"
+                                f" ({len(active_meds)} active in returned list)."
+                            )
+                            if truncated:
+                                # Two distinct, independent causes — say the one(s) that
+                                # actually apply, not a one-size-fits-all "pass page=2".
+                                # The API has more pages (page_context.has_more_page) and
+                                # the client-side `limit` dropping rows from THIS page are
+                                # different problems with different fixes: paging forward
+                                # does nothing for a limit-drop (the hidden rows are on the
+                                # page you already have), and re-suggesting page=2 to a
+                                # caller already on page=3+ just repeats a page they've seen.
+                                _page_ctx = response.get("page_context") or {}
+                                _api_has_more = str(_page_ctx.get("has_more_page", "")).strip().lower() == "true"
+                                _limit_dropped = filtered["filtered_count"] > len(response["medications"])
+                                guidance += (
+                                    " WARNING: this is NOT the patient's complete medication list — more medications exist"
+                                    " than are shown here."
+                                )
+                                if _api_has_more:
+                                    guidance += f" Pass page={(page or 1) + 1} to read the rest."
+                                if _limit_dropped:
+                                    guidance += (
+                                        " Some medications were also hidden by the limit filter — raise or remove limit to"
+                                        " see them; paging will not surface rows cut by limit."
+                                    )
+                                guidance += (
+                                    " Do not state a medication count or rule out an interaction/duplicate therapy from"
+                                    " this page alone. If you combine rows across pages, dedupe by patient_medication_id"
+                                    " first — adjacent pages are not guaranteed not to overlap."
+                                )
+                            guidance += " Check managePatientAllergies() before prescribing new drugs."
+                            response["guidance"] = guidance
                     else:
                         # Get supplements
                         response = await client.get(f"/patients/{patient_id}/supplements")
@@ -700,13 +783,11 @@ async def managePatientDrugs(
                         }
 
                     if substance_type == "medication":
-                        # GET current record to preserve required fields the API mandates on every PUT
-                        current_resp = await client.get(f"/patients/{patient_id}/medications")
-                        current_meds = current_resp.get("medications", [])
-                        current_med = next(
-                            (m for m in current_meds if str(m.get("patient_medication_id")) == str(record_id)),
-                            None,
-                        )
+                        # GET current record to preserve required fields the API mandates on
+                        # every PUT. Walks every page, not just the first — action="list" can
+                        # point a caller at a record on page 2+ (CH-2443), and this lookup must
+                        # be able to find it too.
+                        current_med = await _find_medication_by_id(client, patient_id, record_id)
                         if not current_med:
                             return {
                                 "error": f"Medication record {record_id} not found",
@@ -796,13 +877,11 @@ async def managePatientDrugs(
                         }
 
                     if substance_type == "medication":
-                        # GET current record to preserve required fields the API mandates on every PUT
-                        current_resp = await client.get(f"/patients/{patient_id}/medications")
-                        current_meds = current_resp.get("medications", [])
-                        current_med = next(
-                            (m for m in current_meds if str(m.get("patient_medication_id")) == str(record_id)),
-                            None,
-                        )
+                        # GET current record to preserve required fields the API mandates on
+                        # every PUT. Walks every page, not just the first — action="list" can
+                        # point a caller at a record on page 2+ (CH-2443), and this lookup must
+                        # be able to find it too.
+                        current_med = await _find_medication_by_id(client, patient_id, record_id)
                         if not current_med:
                             return {
                                 "error": f"Medication record {record_id} not found",
