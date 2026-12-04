@@ -667,3 +667,43 @@ def test_note_list_shows_a_truncation_banner_when_flagged() -> None:
     )
 
     assert "More notes exist" in blob
+
+# Vibhu's PR #47 review: the list widgets showed "No known allergies
+# recorded." (etc.) even when a filter or paging emptied the page, sometimes
+# right under the "More allergies exist" banner — contradictory messaging.
+
+def test_allergy_list_shows_neutral_text_when_filtered_to_empty_on_a_nonempty_page() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [], "total_count": 2, "filtered_count": 0, "list_truncated": False},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No known allergies recorded" not in blob
+    assert "No allergies on this page" in blob
+
+
+def test_allergy_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [], "total_count": 0, "list_truncated": False},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No known allergies recorded" in blob
+
+
+def test_note_list_shows_neutral_text_when_filtered_to_empty_on_a_nonempty_page() -> None:
+    blob = json.dumps(
+        app_result(
+            {"quick_notes": [], "total_count": 5, "filtered_count": 0, "list_truncated": False},
+            "note_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No notes on this page" in blob

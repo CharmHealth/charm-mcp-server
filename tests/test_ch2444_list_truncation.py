@@ -75,6 +75,10 @@ def _recalls(n: int) -> list[dict]:
     return [{"patient_recall_id": str(i), "recall_type": "Annual Physical", "status": "active"} for i in range(n)]
 
 
+def _meds(n: int, *, active: bool = True) -> list[dict]:
+    return [{"patient_medication_id": str(i), "drug_name": f"Drug {i}", "is_active": active} for i in range(n)]
+
+
 # ---------------------------------------------------------------------------
 # managePatientAllergies(action="list") — ticket Test Cases 1 and 5
 # ---------------------------------------------------------------------------
@@ -620,3 +624,110 @@ async def test_supplement_discontinue_finds_record_on_page_2(monkeypatch) -> Non
     put_endpoint, put_data = fake.put_calls[0]
     assert put_endpoint == "/patients/p1/supplements/page2-item"
     assert put_data["status"] == "Inactive"
+
+
+# ---------------------------------------------------------------------------
+# Vibhu's PR #47 review: a failed GET must short-circuit before any flags or
+# guidance are computed — otherwise all five list branches report an empty,
+# complete-looking (list_truncated=false) list instead of surfacing the error.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_allergies_list_surfaces_backend_error_instead_of_empty_result(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/patients/p1/allergies": {"error": "upstream timeout"}})
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientAllergies(action="list", patient_id="p1")
+
+    assert "upstream timeout" in str(exc_info.value)
+    assert "No allergies documented" not in str(exc_info.value)
+    assert "list_truncated" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_supplements_list_surfaces_backend_error_instead_of_empty_result(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/patients/p1/supplements": {"error": "upstream timeout"}})
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(action="list", patient_id="p1", substance_type="supplement")
+
+    assert "upstream timeout" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_medications_list_surfaces_backend_error_instead_of_empty_result(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/patients/p1/medications": {"error": "upstream timeout"}})
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(action="list", patient_id="p1", substance_type="medication")
+
+    assert "upstream timeout" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_notes_list_surfaces_backend_error_instead_of_empty_result(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/patients/p1/quicknotes": {"error": "upstream timeout"}})
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_support.managePatientNotes(action="list", patient_id="p1")
+
+    assert "upstream timeout" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_recalls_list_surfaces_backend_error_instead_of_empty_result(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/patients/p1/recalls": {"error": "upstream timeout"}})
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_support.managePatientRecalls(action="list", patient_id="p1")
+
+    assert "upstream timeout" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Vibhu's PR #47 review: the medication branch never had empty-page handling
+# at all (no else clause) — page past the end gave no guidance.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_medications_empty_page_past_end_is_not_a_false_negative(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {"medications": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", page=3,
+    ))
+
+    assert "end of" in result["guidance"].lower()
+    assert "list_truncated" in result
+    assert result["list_truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_medications_filtered_to_zero_on_nonempty_page_mentions_filters(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {
+            "medications": _meds(2, active=False),
+            "page_context": {"has_more_page": "false"},
+        },
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", status_filter="active",
+    ))
+
+    assert "Showing 0 medications" not in result["guidance"]
+    assert "match the provided filters" in result["guidance"]

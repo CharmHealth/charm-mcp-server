@@ -707,6 +707,23 @@ def _items(data: Dict[str, Any], *keys: str) -> List[Any]:
     return []
 
 
+def _page_aware_empty_message(data: Dict[str, Any], item_name: str, none_message: str) -> str:
+    """An empty list here isn't always "none exist" — a filter or a page past
+    the first can empty an otherwise non-empty chart too, and showing
+    `none_message` (e.g. "No known allergies recorded.") for either is
+    contradictory when it renders right under a "more allergies exist"
+    truncation banner (CH-2444 review, Vibhu). `total_count` (the raw page
+    size before filtering) and `page_context.page` (the page the EHR actually
+    served) distinguish a genuinely empty chart from an empty page/filter
+    result without needing a new field on the response.
+    """
+    total_count = data.get("total_count")
+    page_num = (data.get("page_context") or {}).get("page")
+    if (total_count not in (None, 0)) or (page_num and page_num > 1):
+        return f"No {item_name} on this page."
+    return none_message
+
+
 # ── Lists ─────────────────────────────────────────────────────────────
 #
 # Every list is the same shape — a table over one array in the response —
@@ -838,7 +855,7 @@ def medication_list_view(data: Dict[str, Any]) -> Column:
             ident=_first(m, "patient_medication_id", "record_id", "id", default=""),
         )
     view = _records_view(_items(data, "current_medications", "medications"), build,
-                         "No medications on the chart.")
+                         _page_aware_empty_message(data, "medications", "No medications on the chart."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",
@@ -868,7 +885,7 @@ def supplement_list_view(data: Dict[str, Any]) -> Column:
             ident=_first(sp, "patient_supplement_id", "supplement_id", "record_id", "id", default=""),
         )
     view = _records_view(_items(data, "current_supplements", "supplements"), build,
-                         "No supplements on the chart.")
+                         _page_aware_empty_message(data, "supplements", "No supplements on the chart."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",
@@ -913,7 +930,7 @@ def allergy_list_view(data: Dict[str, Any]) -> Column:
             ident=_first(a, "patient_allergy_id", "record_id", "allergy_id", "id", default=""),
         )
     view = _records_view(_items(data, "allergies", "patient_allergies"), build,
-                         "No known allergies recorded.")
+                         _page_aware_empty_message(data, "allergies", "No known allergies recorded."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",
@@ -1031,7 +1048,8 @@ def recall_list_view(data: Dict[str, Any]) -> Column:
                     "due", "provider"),
             ident=_first(r, "patient_recall_id", "record_id", "recall_id", "id", default=""),
         )
-    view = _records_view(_items(data, "recalls", "recall"), build, "No recalls scheduled.")
+    view = _records_view(_items(data, "recalls", "recall"), build,
+                         _page_aware_empty_message(data, "recalls", "No recalls scheduled."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",
@@ -1064,7 +1082,8 @@ def note_list_view(data: Dict[str, Any]) -> Column:
                     "when", "who"),
             ident=_first(n, "quick_notes_id", "record_id", "note_id", "id", default=""),
         )
-    view = _records_view(_items(data, "quick_notes", "notes"), build, "No notes.")
+    view = _records_view(_items(data, "quick_notes", "notes"), build,
+                         _page_aware_empty_message(data, "notes", "No notes."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",
