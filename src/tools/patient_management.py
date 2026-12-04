@@ -4,7 +4,7 @@ from common.app_views import app_result
 from typing import Optional, List, Dict, Any, Literal, TypedDict
 from datetime import date
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values
+from common.utils import build_params_from_locals, strip_empty_values, get_error_response
 from common.filtering import filter_items
 import logging
 from telemetry import telemetry, with_tool_metrics
@@ -385,12 +385,17 @@ async def managePatient(
                         
                         # Get current patient data to extract required fields
                         current_patient = await client.get(f"/patients/{patient_id}")
+                        if (err := get_error_response(
+                            current_patient, "patient", patient_id,
+                            verify_guidance="Verify the patient_id is correct using findPatients()."
+                        )):
+                            return err
                         if not current_patient.get("patient"):
                             return {
                                 "error": "Patient not found",
                                 "guidance": "Verify the patient_id is correct using findPatients()."
                             }
-                        
+
                         current_data = current_patient["patient"]
                         
                         # Include required fields from current data
@@ -413,12 +418,17 @@ async def managePatient(
                         # When update_specific_details=False (default), need to include all existing data
                         # plus any updates to avoid data loss
                         current_patient = await client.get(f"/patients/{patient_id}")
+                        if (err := get_error_response(
+                            current_patient, "patient", patient_id,
+                            verify_guidance="Verify the patient_id is correct using findPatients()."
+                        )):
+                            return err
                         if not current_patient.get("patient"):
                             return {
                                 "error": "Patient not found",
                                 "guidance": "Verify the patient_id is correct using findPatients()."
                             }
-                        
+
                         patient_data = current_patient["patient"].copy()
                         
                         # Remove read-only fields that shouldn't be sent back
