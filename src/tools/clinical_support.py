@@ -8,7 +8,9 @@ from common.utils import (
     build_empty_page_guidance,
     build_params_from_locals,
     build_truncation_warning,
+    failed_read_result,
     page_has_more,
+    read_failure,
     set_list_truncated,
     strip_empty_values,
 )
@@ -101,6 +103,8 @@ async def managePatientNotes(
                     if per_page is not None:
                         list_params["per_page"] = per_page
                     response = await client.get(f"/patients/{patient_id}/quicknotes", params=list_params)
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("this patient's clinical notes", reason)
                     notes_list = response.get("quick_notes") or []
                     total_count = len(notes_list)
 
@@ -289,6 +293,8 @@ async def managePatientRecalls(
                     if per_page is not None:
                         list_params["per_page"] = per_page
                     response = await client.get(f"/patients/{patient_id}/recalls", params=list_params)
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("this patient's recalls", reason)
                     recalls = response.get("recall") or []
                     total_count = len(recalls)
 
@@ -860,6 +866,9 @@ async def managePatientLabs(
     - status_filter: 0 (pending) or 2 (final)
     - from_date / to_date: e.g., from_date="2025-01-01", to_date="2025-12-31" (best-effort against common date fields)
     - limit: e.g., limit=50
+    - start_index / no_of_records: the EHR paginates lab results server-side. A result
+      carries list_truncated — when true more results exist than are shown here. Pass
+      a higher start_index (the guidance gives the exact next value) to read the rest.
 
     When required parameters are missing, ask the user to provide the specific values rather than proceeding with defaults or auto-generated values.
     </instructions>
@@ -922,15 +931,46 @@ async def managePatientLabs(
                     response["total_count"] = total_count
                     response["filtered_count"] = filtered_count
 
-                    if response.get("lab_results"):
-                        result_count = len(response["lab_results"])
+                    result_count = len(response["lab_results"])
+                    # fetchGroupLabListResults builds page_context itself (not the
+                    # generic ReportSelectQuery engine, but the same shape) — has_more_page
+                    # is a real bool computed from an authoritative total-row count
+                    # (LabsAPIHandler.java: start_index + no_of_records - 1 <
+                    # total_records_count), not a fetch-one-extra heuristic. Computed
+                    # unconditionally so list_truncated is always present, even on an
+                    # empty page (CH-2444 review).
+                    truncated = set_list_truncated(
+                        response, response, returned=result_count, fetched=filtered_count,
+                    )
+                    _api_has_more = page_has_more(response)
+                    _limit_dropped = filtered_count > result_count
+
+                    if result_count > 0:
                         if patient_id:
-                            response["guidance"] = f"Found {result_count} lab results for patient {patient_id}. If there is a group_id, use action='get_details' with group_id to see detailed results. Otherwise, use action='get_details' with lab_order_id to see detailed results."
+                            guidance = f"Showing {result_count} lab results on this page for patient {patient_id}. If there is a group_id, use action='get_details' with group_id to see detailed results. Otherwise, use action='get_details' with lab_order_id to see detailed results."
                         else:
-                            response["guidance"] = f"Found {result_count} lab results. Use action='get_details' to see specific result details or filter by patient_id."
+                            guidance = f"Showing {result_count} lab results on this page. Use action='get_details' to see specific result details or filter by patient_id."
+                        if truncated:
+                            # build_truncation_warning's api_has_more branch always says
+                            # "Pass page=N+1" — wrong here, this action's own paging params
+                            # are start_index/no_of_records, not page. Suppress that branch
+                            # (api_has_more=False) to keep only the generic WARNING +
+                            # limit-drop text, then append the correct next-step ourselves.
+                            guidance = build_truncation_warning(
+                                guidance, "lab results", api_has_more=False,
+                                limit_dropped=_limit_dropped, page=None,
+                            )
+                            if _api_has_more:
+                                next_start = (start_index or 0) + (no_of_records or result_count or 1)
+                                guidance += f" Pass start_index={next_start} to read the rest."
+                        response["guidance"] = guidance
                     else:
-                        response["guidance"] = "No lab results found matching the criteria. Check your filter parameters or patient_id."
-                    
+                        response["guidance"] = build_empty_page_guidance(
+                            "lab results", total_count=total_count, filtered_count=filtered_count,
+                            page=None, api_has_more=_api_has_more, limit=limit,
+                            none_documented_msg="No lab results found matching the criteria. Check your filter parameters or patient_id.",
+                        )
+
                     return app_result(strip_empty_values(response), "lab_list")
                     
                 case "get_details":
