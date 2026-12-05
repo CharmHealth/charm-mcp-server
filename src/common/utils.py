@@ -22,6 +22,47 @@ def build_params_from_locals(locals_dict: Dict, exclude: List[str] = None) -> Di
     return params
 
 
+def set_list_truncated(
+    result: Dict[str, Any],
+    api_response: Dict[str, Any],
+    *,
+    returned: int,
+    fetched: Optional[int] = None,
+) -> bool:
+    """
+    Set result["list_truncated"] — "rows exist that you were not shown."
+
+    Two independent ways a list action hides rows, and either one counts:
+      1. The EHR reports further pages (page_context.has_more_page).
+      2. A client-side limit dropped rows from the page already fetched.
+
+    (2) is not hypothetical — patient_management.py's encounters read hit it:
+    encounters_limit=5 against a patient with 8 encounters came back with
+    has_more_page false and 3 rows silently dropped by the slice. A flag wired
+    to the API's pagination alone would have reported that list as complete.
+
+    The EHR serializes has_more_page as the STRING "true"/"false", not a JSON
+    boolean (PatientsAPIUtil.java:5216 does `hasMorePages+""`), so
+    bool(page_context.get("has_more_page")) reads "false" as True. The coercion
+    lives here so no call site has to remember it.
+
+    Args:
+        result: The dict to set the flag on (usually the mutated API response).
+        api_response: The raw API response carrying page_context.
+        returned: Number of rows actually handed back to the caller.
+        fetched: Number of rows available before any client-side limit was
+                 applied. Omit when the call site applies no limit.
+
+    Returns:
+        The flag, so callers can branch their guidance text on it.
+    """
+    page_context = api_response.get("page_context") or {}
+    has_more = str(page_context.get("has_more_page", "")).strip().lower() == "true"
+    dropped = fetched is not None and fetched > returned
+    result["list_truncated"] = bool(has_more or dropped)
+    return result["list_truncated"]
+
+
 def strip_empty_values(data: Any, preserve_empty_lists: bool = True) -> Any:
     """
     Recursively remove empty values from API responses to reduce LLM token usage.
