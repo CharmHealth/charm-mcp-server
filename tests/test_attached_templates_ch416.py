@@ -179,12 +179,20 @@ async def test_soap_fetch_failure_does_not_break_review(monkeypatch) -> None:
 
 class _UpdateFakeClient:
     def __init__(self, templates=None, soap_error=None, attach_responses=None,
-                 save_response=None):
+                 save_response=None, chart_type=None, encounters_pages=None):
         self._templates = templates
         self._soap_error = soap_error
         self._attach = attach_responses or {}
         self._save = save_response if save_response is not None else {"code": "0"}
+        # None means "/encounters" isn't mocked at all (returns {}), which is
+        # how chart_type comes back unknown and the update action defaults to
+        # SOAP — the pre-existing behavior every other test here relies on.
+        self._chart_type = chart_type
+        # 1-indexed list of page responses, for tests simulating a target
+        # encounter that isn't on the first page of GET /encounters.
+        self._encounters_pages = encounters_pages
         self.posts: list[tuple[str, dict]] = []
+        self.encounters_get_calls: list[dict] = []
 
     async def __aenter__(self):
         return self
@@ -199,6 +207,16 @@ class _UpdateFakeClient:
             if self._templates is None:
                 return {"error": "HTTP 503: Service Unavailable"}
             return {"soap_encounter": {"templates": self._templates}}
+        if endpoint == "/encounters":
+            self.encounters_get_calls.append(params or {})
+            if self._encounters_pages is not None:
+                page = (params or {}).get("page", 1)
+                idx = page - 1
+                if 0 <= idx < len(self._encounters_pages):
+                    return self._encounters_pages[idx]
+                return {"encounters": []}
+            if self._chart_type is not None:
+                return {"encounters": [{"encounter_id": "e1", "chart_type": self._chart_type}]}
         return {}
 
     async def post(self, endpoint, data=None, params=None):
@@ -212,6 +230,9 @@ class _UpdateFakeClient:
 
     def save_calls(self):
         return [d for e, d in self.posts if e == "/soap/encounters/e1"]
+
+    def non_soap_save_calls(self):
+        return [d for e, d in self.posts if e == "/patients/p1/encounters/e1/save"]
 
 
 AUTO = {"template_id": "tA", "template_name": "Visit type SOAP", "position": "0", "is_template_deleted": "false"}
@@ -365,6 +386,195 @@ async def test_notes_only_update_still_saves(monkeypatch) -> None:
     result = await _update(monkeypatch, fake, chief_complaint="cough")
 
     assert fake.attach_calls() == []
+    assert fake.save_calls() == [{"chief_complaints": "cough"}]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_free_text_note_sections_are_translated_to_write_keys(monkeypatch) -> None:
+    """physical_examination/assessment_notes/treatment_notes/past_medical_history/
+    family_history/social_history/diets are the same spelling on read (soap_notes)
+    and write — only history_of_present_illness, life_style and instructions
+    differ, per ChartsAPIHandler.saveSOAPNotes (charm-charmehr)."""
+    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP")
+
+    result = await _update(
+        monkeypatch, fake,
+        physical_examination="clear",
+        assessment_notes="stable",
+        treatment_notes="rest",
+        history_of_present_illness="3 days of cough",
+        past_medical_history="none",
+        family_history="none",
+        social_history="non-smoker",
+        diets="low sodium",
+        life_style="sedentary",
+        instructions="follow up in 1 week",
+    )
+
+    assert fake.save_calls() == [{
+        "physical_examination": "clear",
+        "assessment_notes": "stable",
+        "treatment_notes": "rest",
+        "present_illness_history": "3 days of cough",
+        "past_medical_history": "none",
+        "family_history": "none",
+        "social_history": "non-smoker",
+        "diets": "low sodium",
+        "lifestyle": "sedentary",
+        "patient_notes": "follow up in 1 week",
+    }]
+    assert result["updated"] is True
+
+
+# ── manageEncounter(action="update") on a non-SOAP chart ────────────────
+#
+# This tool's own action="create" always makes a SOAP chart, but action="update"
+# can be pointed at any pre-existing encounter_id — including a legacy
+# Comprehensive/Brief/Quick chart. That chart type has no SOAP templates/entries
+# and a different (and differently-spelled) note-field set, saved through
+# /patients/{patient_id}/encounters/{encounter_id}/save instead of
+# /soap/encounters/{encounter_id} — per ChartsBeanImpl.addOrUpdateEncounterNotes
+# (charm-charmehr), which is also the only place family_history/social_history
+# collapse into one combined family_and_social_history field.
+
+
+@pytest.mark.asyncio
+async def test_non_soap_chart_routes_to_the_patient_save_endpoint(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Comprehensive")
+
+    result = await _update(
+        monkeypatch, fake,
+        chief_complaint="cough",
+        physical_examination="clear",
+        history_of_present_illness="3 days of cough",
+        family_and_social_history="non-smoker",
+        symptoms="fatigue",
+        self_notes="patient anxious",
+        follow_up_appointment="2 weeks",
+        review_of_systems="negative",
+        condition_related_to="work",
+        psychotherapy_notes="n/a",
+        life_style="sedentary",
+        instructions="rest",
+    )
+
+    assert fake.attach_calls() == []
+    assert fake.save_calls() == []
+    assert fake.non_soap_save_calls() == [{
+        "chief_complaints": "cough",
+        "physical_examination": "clear",
+        "present_illness_history": "3 days of cough",
+        "family_social_history": "non-smoker",
+        "symptoms": "fatigue",
+        "self_notes": "patient anxious",
+        "followup_notes": "2 weeks",
+        "review_of_systems": "negative",
+        "condition_related_to": "work",
+        "psychotherapy_notes": "n/a",
+        "lifestyle": "sedentary",
+        "patient_notes": "rest",
+    }]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_template_ids_rejected_on_non_soap_chart(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, template_ids="tB")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.attach_calls() == []
+    assert fake.posts == []
+    assert "template_ids" in body["error"]
+    assert "SOAP-chart" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_entries_rejected_on_non_soap_chart(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, entries='[{"entry_id":"1","answer":"x"}]')
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "entries" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_separate_family_and_social_history_rejected_on_non_soap_chart(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, family_history="none")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "family_history" in body["error"]
+    assert "family_and_social_history" in body["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_non_soap_only_fields_rejected_on_soap_chart(monkeypatch) -> None:
+    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "symptoms" in body["error"]
+    assert "non-SOAP-chart" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_chart_type_lookup_pages_past_the_first_page(monkeypatch) -> None:
+    """GET /encounters is paginated (see action="list"). A target encounter
+    that isn't on the first page must not be treated as "confirmed SOAP" —
+    the lookup has to page through until it's found."""
+    fake = _UpdateFakeClient(encounters_pages=[
+        {"encounters": [{"encounter_id": "other", "chart_type": "SOAP"}],
+         "page_context": {"has_more_page": "true"}},
+        {"encounters": [{"encounter_id": "e1", "chart_type": "Brief"}],
+         "page_context": {"has_more_page": "false"}},
+    ])
+
+    result = await _update(monkeypatch, fake, symptoms="fatigue")
+
+    assert len(fake.encounters_get_calls) == 2
+    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue"}]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_chart_type_rejects_new_note_fields(monkeypatch) -> None:
+    """If the chart_type lookup never finds the encounter (read failed, or it
+    ran out of pages), a new note-section field can't be routed or validated
+    safely — it must error out rather than silently guess SOAP and risk
+    writing to the wrong endpoint."""
+    fake = _UpdateFakeClient()  # "/encounters" returns {}: no match, ever
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, physical_examination="clear")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "chart_type" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_chart_type_still_allows_legacy_fields(monkeypatch) -> None:
+    """template_ids/entries/chief_complaint always went to the SOAP endpoint
+    before this feature existed, regardless of actual chart_type — an
+    unconfirmed chart_type must not newly block them."""
+    fake = _UpdateFakeClient(templates=[AUTO])  # AUTO occupies position "0"
+
+    result = await _update(monkeypatch, fake, chief_complaint="cough", template_ids="tB")
+
+    assert fake.attach_calls() == [{"template_id": "tB", "position": "1"}]
     assert fake.save_calls() == [{"chief_complaints": "cough"}]
     assert result["updated"] is True
 
