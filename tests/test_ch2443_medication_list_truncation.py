@@ -378,9 +378,10 @@ async def test_find_medication_by_id_walks_pages_until_found():
         },
     })
 
-    match = await clinical_data._find_medication_by_id(fake, "p1", "target")
+    match, error = await clinical_data._find_medication_by_id(fake, "p1", "target")
 
     assert match == {"patient_medication_id": "target", "directions": "old"}
+    assert error is None
     assert [p.get("page", 1) for _, p in fake.get_calls] == [1, 2]
 
 
@@ -392,10 +393,51 @@ async def test_find_medication_by_id_stops_when_api_reports_no_more_pages():
         },
     })
 
-    match = await clinical_data._find_medication_by_id(fake, "p1", "target")
+    match, error = await clinical_data._find_medication_by_id(fake, "p1", "target")
 
     assert match is None
+    assert error is None
     assert len(fake.get_calls) == 1  # never asked for page 2 — has_more_page was false
+
+
+@pytest.mark.asyncio
+async def test_find_medication_by_id_stops_and_surfaces_a_failed_page(monkeypatch) -> None:
+    """CH-2081 + CH-2443 merge: a failed page must stop the walk and surface the
+    error, not be read as "no match on this page, keep paging" (which would
+    eventually report the real record as "not found")."""
+    fake = _PagedFakeAPIClient(pages={
+        "/patients/p1/medications": {
+            1: {"medications": [{"patient_medication_id": "other"}], "page_context": {"has_more_page": "true"}},
+            2: {"error": "HTTP 503: Service Unavailable"},
+        },
+    })
+
+    match, error = await clinical_data._find_medication_by_id(fake, "p1", "target")
+
+    assert match is None
+    assert error is not None
+    assert "503" in error["error"]
+    assert len(fake.get_calls) == 2  # stopped at the failed page, never tried a 3rd
+
+
+@pytest.mark.asyncio
+async def test_update_reports_the_failed_page_not_not_found(monkeypatch) -> None:
+    fake = _PagedFakeAPIClient(pages={
+        "/patients/p1/medications": {
+            1: {"error": "HTTP 503: Service Unavailable"},
+        },
+    })
+    _paged_patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="update", patient_id="p1", substance_type="medication",
+            record_id="m2", directions="new directions",
+        )
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+    assert "not found" not in payload["error"].lower()
 
 
 @pytest.mark.asyncio
