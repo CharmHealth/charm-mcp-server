@@ -1,6 +1,7 @@
 import re
 from typing import Dict, Any, List, Optional
 from datetime import date, time
+import re
 
 def build_params_from_locals(locals_dict: Dict, exclude: List[str] = None) -> Dict[str, Any]:
     """
@@ -61,6 +62,46 @@ def set_list_truncated(
     dropped = fetched is not None and fetched > returned
     result["list_truncated"] = bool(has_more or dropped)
     return result["list_truncated"]
+
+
+def read_failure(response: Any) -> Optional[str]:
+    """Why a CharmHealthAPIClient read failed, or None when it succeeded.
+
+    The client returns {"error": "HTTP 503: ..."} instead of raising, so a
+    caller that goes straight to `response.get("medications", [])` turns a
+    failed read into "no medications" (Vibhu, PR #46 review). Check this
+    first. A bare list (some endpoints answer with one) is a success. The
+    text is capped because it is the backend's own message and can be long.
+    """
+    if response is None:
+        return "no response"
+    if isinstance(response, dict) and response.get("error"):
+        return str(response["error"])[:200]
+    return None
+
+
+def failed_read_result(what: str, reason: str) -> Dict[str, Any]:
+    """The error a list read returns when its only read failed.
+
+    Return this immediately, before computing list_truncated or guidance from
+    the (failed) response — a failed fetch must not read as an empty or
+    complete list.
+    """
+    # A 4xx other than 429 fails the same way on retry: it is a wrong id or a
+    # missing parameter. Only a 5xx, a 429 or a network error is worth retrying.
+    match = re.match(r"HTTP (\d{3})", reason)
+    status = int(match.group(1)) if match else None
+    if status is not None and 400 <= status < 500 and status != 429:
+        advice = (
+            "The request was rejected, so retrying won't help. Check the ids and "
+            "parameters (findPatients or getPracticeInfo can confirm them)."
+        )
+    else:
+        advice = "This is likely temporary. Retry; don't treat this as none."
+    return {
+        "error": f"Could not read {what}: {reason}",
+        "guidance": f"The {what} read failed, so it is not known what is there. {advice}",
+    }
 
 
 def strip_empty_values(data: Any, preserve_empty_lists: bool = True) -> Any:

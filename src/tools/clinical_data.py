@@ -12,7 +12,14 @@ class VitalEntry(BaseModel):
     vital_value: str = Field(description="The vital value, numeric only — no units (put units in vital_unit, not here)")
     vital_unit: str = Field(default="", description="Unit of measurement (e.g., 'ft', 'ins', 'lbs', 'mmHg')")
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, get_error_response, set_list_truncated, strip_empty_values
+from common.utils import (
+    build_params_from_locals,
+    failed_read_result,
+    get_error_response,
+    read_failure,
+    set_list_truncated,
+    strip_empty_values,
+)
 from common.filtering import filter_items
 from common.field_validation import check_icd10, decode_boolean_status
 import logging
@@ -543,6 +550,8 @@ async def managePatientDrugs(
                         if per_page is not None:
                             list_params["per_page"] = per_page
                         response = await client.get(f"/patients/{patient_id}/medications", params=list_params)
+                        if (reason := read_failure(response)) is not None:
+                            return failed_read_result("this patient's medications", reason)
                         if response.get("medications"):
                             meds = response.get("medications", [])
                             # The size of THIS PAGE, not the patient's medication total —

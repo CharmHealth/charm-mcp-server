@@ -161,6 +161,27 @@ async def test_case2_single_page_is_not_flagged_and_guidance_is_unchanged(monkey
 
 
 @pytest.mark.asyncio
+async def test_list_medications_get_failure_is_not_read_as_empty_or_complete(monkeypatch) -> None:
+    """Vibhu, PR #46 review: a failed GET must not reach list_truncated/guidance
+    construction at all -- not report an empty list, and not report list_truncated:
+    false (which would read as "confirmed complete")."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {"error": "HTTP 503: Service Unavailable"},
+    })
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="list", patient_id="p1", substance_type="medication",
+        )
+
+    payload = json.loads(str(exc_info.value))
+    assert "HTTP 503" in payload["error"]
+    assert "list_truncated" not in payload
+    assert "medications" not in payload
+
+
+@pytest.mark.asyncio
 async def test_case3_has_more_page_literal_string_false_is_not_truthy(monkeypatch) -> None:
     fake = _FakeAPIClient(get_responses={
         "/patients/p1/medications": {
