@@ -422,13 +422,18 @@ async def manageEncounter(
                     try:
                         vitals_response = await client.get(f"/patients/{patient_id}/vitals")
                         all_vitals = vitals_response.get("vital_entries", [])
+                        # CH-2537: the EHR API returns this encounter_id as a
+                        # number while the param here is a str — compare as
+                        # strings on both sides, same as the diagnoses filter
+                        # just below, or every vitals list comes back empty.
                         encounter_details["vitals"] = [
-                            v for v in all_vitals 
-                            if v.get("encounter_id") == encounter_id
+                            v for v in all_vitals
+                            if str(v.get("encounter_id")) == str(encounter_id)
                         ]
                     except Exception as e:
                         logger.error(f"Error fetching vitals: {e}")
                         encounter_details["vitals"] = []
+                        encounter_details["vitals_unavailable"] = True
 
                     # Get diagnoses for this encounter
                     try:
@@ -441,6 +446,7 @@ async def manageEncounter(
                     except Exception as e:
                         logger.error(f"Error fetching diagnoses: {e}")
                         encounter_details["diagnoses"] = []
+                        encounter_details["diagnoses_unavailable"] = True
 
                     # Get medications for this encounter
                     try:
