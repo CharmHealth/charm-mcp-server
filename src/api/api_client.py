@@ -7,8 +7,18 @@ import logging
 from typing import Optional, Dict, Any
 from asyncio import Lock
 from telemetry import record_api_call, start_api_call, end_api_call, set_client_context
+from common.auth import token_id
 import re
 logger = logging.getLogger(__name__)
+
+
+def _ehr_error_code(response: httpx.Response) -> str:
+    """The EHR's ``code`` from an error body (e.g. RBAC_ERROR's number), or ``-``."""
+    try:
+        code = response.json().get("code")
+    except Exception:
+        return "-"
+    return "-" if code is None else str(code)
 
 # httpx logs every request URL at INFO, query string included, so a patient
 # search by name or date of birth would write those values to the log. The
@@ -32,9 +42,16 @@ class CharmHealthAPIClient:
                  client_secret: Optional[str] = None,
                  redirect_uri: Optional[str] = None,
                  token_url: Optional[str] = None,
+                 chis_session: Optional[str] = None,
+                 account_id: Optional[str] = None,
+                 session_cookie_name: Optional[str] = None,
                  max_retries: int = 3,
                  timeout: int = 30):
         self.base_url = base_url or os.getenv("CHARMHEALTH_BASE_URL")
+        # A CHIS caller (common/auth.py): the access token is a CHIS Bearer for the
+        # practice whose AppGroup id this is. It is sent as it came, never refreshed.
+        self.account_id = account_id
+        self.chis = bool(account_id) and not chis_session
         self.api_key = api_key or os.getenv("CHARMHEALTH_API_KEY")
         self.client_id = client_id or os.getenv("CHARMHEALTH_CLIENT_ID")
         self.client_secret = client_secret or os.getenv("CHARMHEALTH_CLIENT_SECRET")
@@ -47,7 +64,16 @@ class CharmHealthAPIClient:
         # would pair a user's access token with the *server's* refresh token, so
         # the session would silently become the server's account on the first
         # refresh: a cross-tenant escalation that raises nothing and logs nothing.
-        self.user_scoped = bool(access_token)
+        # A CHIS session (CH-1574) is a user credential of its own: the EHR
+        # reads it from the Cookie header and applies that user's permissions.
+        # It has nothing to refresh with, and the server's refresh token must
+        # never stand in for it.
+        self._chis_session = chis_session
+        self._account_id = account_id
+        self._session_cookie_name = session_cookie_name
+        if chis_session and not (account_id and session_cookie_name):
+            raise ValueError("A CHIS session needs an account_id and a session_cookie_name")
+        self.user_scoped = bool(access_token or chis_session)
         if self.user_scoped:
             self.refresh_token = refresh_token
         else:
@@ -55,12 +81,21 @@ class CharmHealthAPIClient:
 
         # One of the two is required: a per-user access token, or a refresh token
         # to mint one with.
-        if not self.refresh_token and not access_token:
+        if not self.refresh_token and not access_token and not chis_session:
             raise ValueError(
                 "Missing credentials: supply an access_token (per-user) or a "
                 "refresh_token (server-scoped)"
             )
-        if not self.client_id:
+        if self.chis:
+            # A CHIS client sends only the caller's token. Without one it would send
+            # "Bearer None", since the refresh token below is dropped.
+            if not access_token:
+                raise ValueError("A CHIS client (account_id) needs the caller's access_token")
+            # Nothing Zoho applies: no client id, no refresh, no shared token cache.
+            self.refresh_token = None
+            self._token_jti = token_id(access_token)
+        elif not self.client_id and not chis_session:
+            # A CHIS session sends no Zoho credential, so it needs no client id.
             raise ValueError("Missing client_id")
         
         self.max_retries = max_retries
@@ -92,14 +127,18 @@ class CharmHealthAPIClient:
     async def ensure_client(self):
         logger.info("Ensuring CharmHealth API client")
         if self._client is None:
+            headers = {
+                "api_key": self.api_key,
+                "Content-Type": "application/json",
+                "Cache-Control": "no-cache"
+            }
+            if self._chis_session or self.chis:
+                # api_key is the Zoho API's header; a CHIS caller has none to send.
+                headers.pop("api_key")
             self._client = httpx.AsyncClient(
                 base_url=self.base_url,
                 timeout=self.timeout,
-                headers={
-                    "api_key": self.api_key,
-                    "Content-Type": "application/json",
-                    "Cache-Control": "no-cache"
-                }
+                headers=headers,
             )
         
         
@@ -110,7 +149,23 @@ class CharmHealthAPIClient:
     
     async def _get_auth_headers(self) -> Dict[str, str]:
         logger.info("Getting auth headers")
+        if self._chis_session:
+            # No Authorization and no api_key: the EHR checks a Bearer first, and
+            # a session caller is proven to work with the cookie alone.
+            return {
+                "Cookie": f"{self._session_cookie_name}={self._chis_session}",
+                "X-ACCOUNT-ID": self._account_id,
+                "Content-Type": "application/json",
+                "Cache-Control": "no-cache",
+            }
         token = await self._get_valid_token()
+        if self.chis:
+            return {
+                "Authorization": f"Bearer {token}",
+                "X-ACCOUNT-ID": self.account_id,
+                "Content-Type": "application/json",
+                "Cache-Control": "no-cache"
+            }
         return {
             "api_key": self.api_key,
             # "Authorization": f"Bearer {token}",
@@ -121,6 +176,9 @@ class CharmHealthAPIClient:
     
     async def _get_valid_token(self) -> str:
         logger.info("Getting valid CharmHealth API token")
+        if self.chis:
+            # The caller owns this token's lifetime; the EHR says when it has expired.
+            return self._auth_token
         current_time = time.time()
 
         if self._auth_token and current_time < (self._token_expires_at - 300):
@@ -299,6 +357,21 @@ class CharmHealthAPIClient:
             duration = time.time() - start_time
             record_api_call(self.client_id, False, clean_endpoint, method, duration)
             
+            if e.response.status_code == 401 and self._chis_session:
+                # The session expired or was signed out. There is nothing to
+                # refresh; the user has to sign in again.
+                logger.error(f"HTTP 401 on {method} {clean_endpoint}: the CHIS session was rejected")
+                return {"error": "HTTP 401: the CHIS session was rejected; the user must sign in again"}
+            if self.chis:
+                # No refresh to retry with. Name the token and the EHR's own error code
+                # (RBAC_ERROR for a role the service account lacks) so a failed run's
+                # line points at the step that refused it. Never the token itself.
+                logger.error(
+                    f"HTTP error {e.response.status_code} on {method} {clean_endpoint} in {duration:.3f}s "
+                    f"jti={self._token_jti} account={self.account_id} code={_ehr_error_code(e.response)}"
+                )
+                return {"error": f"HTTP {e.response.status_code}: {e.response.text}"}
+
             if e.response.status_code == 401 and not auth_retried:
                 # Refresh and retry exactly once per request, regardless of max_retries.
                 # A 401 that survives a *freshly refreshed* token means the token was
@@ -319,7 +392,26 @@ class CharmHealthAPIClient:
                     pass
                 return await self._make_request(method, endpoint, params, data, retry_count, auth_retried=True)
             logger.error(f"HTTP error {e.response.status_code} on {method} {clean_endpoint} in {duration:.3f}s")
-            return {"error": f"HTTP {e.response.status_code}: {e.response.text}"}
+            result = {"error": f"HTTP {e.response.status_code}: {e.response.text}"}
+            # The backing API often names the offending field in its own JSON body
+            # (e.g. {"code":2,"error_input":"facility_ids","message":"..."}) — surface
+            # that as a field-keyed error whenever it's present, additively, so a
+            # caller that only checks "error" sees no change in behavior.
+            try:
+                body = e.response.json()
+            except ValueError:
+                body = None
+            error_input = body.get("error_input") if isinstance(body, dict) else None
+            if isinstance(error_input, str) and error_input:
+                # error_input can itself be a comma-separated list of field names
+                # (e.g. "facility_id,patient_id") when more than one field is
+                # offending — split so each gets its own field_errors key instead
+                # of one unmatchable compound key.
+                message = body.get("message", "invalid value")
+                fields = [f.strip() for f in error_input.split(",") if f.strip()]
+                if fields:
+                    result["field_errors"] = {field: message for field in fields}
+            return result
 
         except httpx.RequestError as e:
             # Record failed API call
@@ -384,10 +476,15 @@ class CharmHealthAPIClient:
         which stays the same while access tokens rotate. A bearer-auth client
         has no refresh token, so it keys on its access token. A key is per
         user, which is narrower than per practice: callers in one practice do
-        not share entries, and no caller can reach another practice's."""
+        not share entries, and no caller can reach another practice's.
+
+        A CHIS caller is the exception to "the credential does": its practice is
+        picked by ``X-ACCOUNT-ID``, so one token may be sent for several
+        practices. Its account id is part of the key, so each practice gets its
+        own entries."""
         import hashlib
-        secret = self.refresh_token or self._auth_token or ""
-        material = f"{self.base_url}\0{self.client_id}\0{secret}"
+        secret = self.refresh_token or self._auth_token or self._chis_session or ""
+        material = f"{self.base_url}\0{self.client_id}\0{secret}\0{self._account_id or ''}"
         return hashlib.sha256(material.encode()).hexdigest()[:32]
 
     def _token_cache_key(self) -> str:
