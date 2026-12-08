@@ -5,7 +5,9 @@ from api import CharmHealthAPIClient
 from common.utils import (
     build_empty_page_guidance,
     build_truncation_warning,
+    failed_read_result,
     page_has_more,
+    read_failure,
     set_list_truncated,
     strip_empty_values,
 )
@@ -320,6 +322,11 @@ async def _list_messages(
         secure_params["facility_id"] = int(facility_id)
 
     secure_response = await client.get("/messages", params=secure_params)
+    # A failed read must not read as zero messages / end of list — same
+    # reasoning as encounter_management.py's list action (review finding on
+    # PR #51).
+    if (reason := read_failure(secure_response)) is not None:
+        return failed_read_result("secure messages", reason)
     secure_messages = secure_response.get("messages", [])
     for msg in secure_messages:
         msg["channel"] = "secure"
@@ -377,7 +384,11 @@ async def _get_thread(
     # JSON bool, set only when present) that would make a fine list_truncated
     # source once the key bug above is fixed — not wired here since the messages
     # list it would describe is itself broken.
-    if include_sms:
+    # Fetched only on page 1, not every page: neither this nor the WhatsApp branch
+    # below is deduped against what the caller already has, so refetching on page
+    # 2+ (once the secure channel's own pagination invites "pass page=2") would
+    # re-append the same records every time (review finding on PR #51).
+    if include_sms and (page or 1) == 1:
         sms_response = await client.get(
             f"/textmessages",
             params={"patient_id": patient_id, "type": "BOTH", "page": page or 1},
@@ -396,7 +407,8 @@ async def _get_thread(
     # route. A separate endpoint, /messages/whatsapp/fetch_conversation, takes
     # pracPatId/toNumber and looks like the actually-correct one for this use
     # case, but that needs live verification before swapping it in blind.
-    if include_whatsapp:
+    # Page 1 only — same reason as the SMS branch above.
+    if include_whatsapp and (page or 1) == 1:
         wa_response = await client.get(
             "/messages/whatsapp/fetch_patient_records",
             params={"patient_id": patient_id},
@@ -420,6 +432,13 @@ async def _get_thread(
             f"/messages/patient/{patient_id}",
             params=secure_params,
         )
+        # A failed read must not read as "no more secure messages" — the same
+        # false-complete trap as the other list sites (review finding on PR #51).
+        # sms/whatsapp above may have partially succeeded, but the secure channel
+        # is the only completeness signal this result has, so a failure here is
+        # surfaced rather than silently reported as list_truncated=False.
+        if (reason := read_failure(secure_response)) is not None:
+            return failed_read_result("secure messages", reason)
         for msg in secure_response.get("messages", []):
             msg["channel"] = "secure"
             results["messages"].append(msg)
@@ -430,8 +449,15 @@ async def _get_thread(
     # list_truncated only reflects the secure-messages source — the only one of
     # the three with a real, wired completion signal right now (see the sms/
     # whatsapp notes above). It is an honest partial signal, not a guarantee
-    # that sms/whatsapp are complete.
-    results["list_truncated"] = secure_has_more
+    # that sms/whatsapp are complete. Set only when the secure channel was
+    # actually fetched (thread_channel in 'secure'/'all'/None) — otherwise
+    # secure_has_more is just its unread initial False, and reporting that as
+    # list_truncated: false would claim completeness for a channel (sms/
+    # whatsapp-only) this code admits it cannot measure (review finding on
+    # PR #51). Omitting the key is the honest answer, same as billing's
+    # no-signal endpoints.
+    if include_secure:
+        results["list_truncated"] = secure_has_more
 
     if results["messages"]:
         guidance = f"Showing {results['total_count']} messages with this patient on this page. Use action='send' to respond."

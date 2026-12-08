@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from fastmcp.exceptions import ToolError
 
 from tools import task_management
 
@@ -145,3 +146,18 @@ async def test_page_and_per_page_still_pass_through_to_the_api(monkeypatch) -> N
     assert endpoint == "/tasks"
     assert params["page"] == 2
     assert params["per_page"] == 50
+
+
+@pytest.mark.asyncio
+async def test_failed_read_surfaces_the_error_not_zero_tasks(monkeypatch) -> None:
+    """Claude's review on PR #51: client.get() returns {"error": ...} rather
+    than raising — `.get("tasks", [])` would read that as zero tasks, and
+    set_list_truncated() would then report a failed read as complete."""
+    fake = _FakeAPIClient(get_responses={"/tasks": {"error": "HTTP 503: Service Unavailable"}})
+
+    with pytest.raises(ToolError) as exc_info:
+        await _list(monkeypatch, fake)
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+    assert "list_truncated" not in payload

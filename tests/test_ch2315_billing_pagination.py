@@ -84,6 +84,41 @@ async def test_invoices_page_translates_to_start_index_not_a_silent_noop(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_invoices_page_without_per_page_still_sends_count(monkeypatch) -> None:
+    """Claude's review on PR #51: count was only sent when per_page was passed
+    explicitly, but start_index always assumed effective_per_page (100) as the
+    stride regardless — page=2 with no per_page used to compute start_index=101
+    while the EHR fell back to its own (unknown, not necessarily 100) default
+    page size, silently skipping or repeating rows between the two."""
+    fake = _FakeAPIClient(get_responses={"/invoices": _invoices(1)})
+    _patch_client(monkeypatch, fake)
+
+    await billing.managePatientBilling(action="list_invoices", patient_id="p1", page=2)
+
+    _, params = fake.get_calls[0]
+    assert params["count"] == 100
+    assert params["start_index"] == 101
+
+
+@pytest.mark.asyncio
+async def test_invoices_truncation_wording_is_hedged_not_definitive(monkeypatch) -> None:
+    """Claude's review on PR #51: list_truncated here is inferred from a full
+    page, not reported by the EHR (no page_context at all) — the guidance must
+    not state "more invoices exist" as settled fact, since a patient whose
+    invoice count lands exactly on a page boundary would be told that wrongly."""
+    fake = _FakeAPIClient(get_responses={"/invoices": _invoices(10)})
+    _patch_client(monkeypatch, fake)
+
+    result = await billing.managePatientBilling(
+        action="list_invoices", patient_id="p1", per_page=10,
+    )
+
+    assert "may exist" in result["guidance"]
+    assert "WARNING" not in result["guidance"]
+    assert "more invoices exist than are shown here" not in result["guidance"]
+
+
+@pytest.mark.asyncio
 async def test_invoices_per_page_capped_at_100(monkeypatch) -> None:
     fake = _FakeAPIClient(get_responses={"/invoices": _invoices(1)})
     _patch_client(monkeypatch, fake)
@@ -173,6 +208,18 @@ async def test_receipts_full_hardcoded_page_infers_more_may_exist(monkeypatch) -
 
     assert result["list_truncated"] is True
     assert "page=2" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_receipts_truncation_wording_is_hedged_not_definitive(monkeypatch) -> None:
+    """Same hedging as invoices — see test_invoices_truncation_wording_is_hedged_not_definitive."""
+    fake = _FakeAPIClient(get_responses={"/receipts": _receipts(100)})
+    _patch_client(monkeypatch, fake)
+
+    result = await billing.managePatientBilling(action="get_receipts", patient_id="p1")
+
+    assert "may exist" in result["guidance"]
+    assert "WARNING" not in result["guidance"]
 
 
 @pytest.mark.asyncio

@@ -8,7 +8,9 @@ from common.utils import (
     build_empty_page_guidance,
     build_params_from_locals,
     build_truncation_warning,
+    failed_read_result,
     page_has_more,
+    read_failure,
     set_list_truncated,
     strip_empty_values,
 )
@@ -304,6 +306,14 @@ async def manageEncounter(
                         params["page"] = page
 
                     response = await client.get("/encounters", params=params)
+                    # client.get() returns {"error": ...} rather than raising on a failed
+                    # request — `.get("encounters", [])` below would otherwise read that
+                    # as "zero encounters", and set_list_truncated() would then write
+                    # list_truncated=False on a response with no page_context, which
+                    # build_empty_page_guidance reads as "end of list" (review finding
+                    # on PR #51). Fail loudly instead, before either runs.
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("encounters", reason)
                     encounters = response.get("encounters") or []
                     response["total_count"] = len(encounters)
                     # Computed unconditionally so list_truncated is always present,

@@ -26,7 +26,10 @@ under plain `uv run pytest` (no tests/__init__.py). Always verify with
 
 from __future__ import annotations
 
+import json
+
 import pytest
+from fastmcp.exceptions import ToolError
 
 from tools import communication
 
@@ -219,3 +222,75 @@ async def test_get_thread_whatsapp_sends_no_patient_id_the_route_accepts(monkeyp
     endpoint, params = fake.get_calls[0]
     assert endpoint == "/messages/whatsapp/fetch_patient_records"
     assert params == {"patient_id": "p1"}  # sent, but the route doesn't declare it
+
+
+# ---------------------------------------------------------------------------
+# Claude's review on PR #51
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_list_failed_read_surfaces_the_error_not_zero_messages(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/messages": {"error": "HTTP 503: Service Unavailable"}})
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await communication.manageMessages(action="list")
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+    assert "list_truncated" not in payload
+
+
+@pytest.mark.asyncio
+async def test_get_thread_secure_failed_read_surfaces_the_error(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/messages/patient/p1": {"error": "HTTP 503: Service Unavailable"}})
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await communication.manageMessages(
+            action="get_thread", patient_id="p1", thread_channel="secure",
+        )
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_get_thread_whatsapp_and_sms_are_not_refetched_on_page_2(monkeypatch) -> None:
+    """Claude's review on PR #51: the secure channel now genuinely paginates
+    and tells the caller to "pass page=2", but neither SMS nor WhatsApp is
+    deduped against what the caller already has — fetching them again on
+    page 2+ would re-append the exact same records every time."""
+    fake = _FakeAPIClient(get_responses={
+        "/textmessages": {"messages": []},
+        "/messages/whatsapp/fetch_patient_records": {"messages": [{"message_id": "wa1"}]},
+        "/messages/patient/p1": {"messages": _messages(1), "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    await communication.manageMessages(
+        action="get_thread", patient_id="p1", thread_channel="all", page=2,
+    )
+
+    endpoints_called = [c[0] for c in fake.get_calls]
+    assert "/messages/whatsapp/fetch_patient_records" not in endpoints_called
+    assert "/textmessages" not in endpoints_called
+    assert "/messages/patient/p1" in endpoints_called
+
+
+@pytest.mark.asyncio
+async def test_get_thread_whatsapp_only_omits_list_truncated_not_false(monkeypatch) -> None:
+    """Claude's review on PR #51: list_truncated was being set to False
+    unconditionally even when the secure channel (the only measured source)
+    was never fetched — claiming completeness for a channel this code admits
+    it cannot measure. Omitting the key is the honest answer."""
+    fake = _FakeAPIClient(get_responses={
+        "/messages/whatsapp/fetch_patient_records": {"messages": [{"message_id": "wa1"}]},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = await communication.manageMessages(
+        action="get_thread", patient_id="p1", thread_channel="whatsapp",
+    )
+
+    assert "list_truncated" not in result

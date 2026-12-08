@@ -1037,7 +1037,7 @@ def lab_list_view(data: Dict[str, Any]) -> Column:
             ident=_first(lab, "group_id", "lab_order_id", default=""),
         )
     view = _records_view(_items(data, "lab_results", "lab_orders"), build,
-                         "No lab results available.")
+                         _page_aware_empty_message(data, "lab results", "No lab results available."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",
@@ -1071,7 +1071,8 @@ def task_list_view(data: Dict[str, Any]) -> Column:
                     "due", "priority", "owner", "patient"),
             ident=_first(t, "task_id", "record_id", "id", default=""),
         )
-    view = _records_view(_items(data, "tasks"), build, "No tasks.")
+    view = _records_view(_items(data, "tasks"), build,
+                         _page_aware_empty_message(data, "tasks", "No tasks."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",
@@ -1184,7 +1185,7 @@ def encounter_list_view(data: Dict[str, Any]) -> Column:
             ident=_first(e, "encounter_id", "record_id", "id", default=""),
         )
     view = _records_view(_items(data, "recent_encounters", "encounters"), build,
-                         "No encounters on file.")
+                         _page_aware_empty_message(data, "encounters", "No encounters on file."))
     if data.get("list_truncated"):
         banner = Alert(
             variant="warning",

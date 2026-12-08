@@ -3,7 +3,7 @@ from common.auth import resolve_auth
 from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import date, timedelta
 from api import CharmHealthAPIClient
-from common.utils import build_empty_page_guidance, build_truncation_warning, strip_empty_values
+from common.utils import build_empty_page_guidance, strip_empty_values
 import json
 import logging
 from telemetry import telemetry, with_tool_metrics
@@ -11,6 +11,22 @@ from telemetry import telemetry, with_tool_metrics
 logger = logging.getLogger(__name__)
 
 billing_mcp = FastMCP(name="CharmHealth Billing MCP Server")
+
+
+def _inferred_page_full_notice(guidance: str, item_name: str, page: Optional[int]) -> str:
+    """Hedge, not warn — for the two billing endpoints with no page_context at all.
+
+    build_truncation_warning() states "more X exist" as fact, which is right when
+    page_context.has_more_page actually said so. Here list_truncated is inferred purely
+    from "the page came back full" — a real possibility, not a reported one. A patient
+    whose invoice count lands exactly on a page boundary would otherwise be told more
+    invoices exist when there are none (review finding on PR #51).
+    """
+    sep = "" if guidance.rstrip().endswith((".", "!", "?")) else "."
+    return (
+        f"{guidance.rstrip()}{sep} This page is full, so more {item_name} may exist —"
+        f" check page={(page or 1) + 1} to see."
+    )
 
 
 @billing_mcp.tool
@@ -139,8 +155,13 @@ async def managePatientBilling(
                     }
                     if facility_id:
                         params["facility_id"] = facility_id
-                    if per_page:
-                        params["count"] = effective_per_page
+                    # Always sent, not just when the caller passes per_page explicitly —
+                    # start_index below assumes effective_per_page as the stride regardless.
+                    # Omitting count whenever per_page is None let the EHR fall back to its
+                    # own default page size (unknown, not necessarily 100) while start_index
+                    # kept assuming 100, silently skipping or repeating rows between the two
+                    # (review finding on PR #51).
+                    params["count"] = effective_per_page
                     if page:
                         params["start_index"] = (page - 1) * effective_per_page + 1
 
@@ -175,10 +196,7 @@ async def managePatientBilling(
                             "Use send_balance_reminder to notify the patient."
                         )
                         if api_has_more:
-                            guidance = build_truncation_warning(
-                                guidance, "invoices", api_has_more=True,
-                                limit_dropped=False, page=page,
-                            )
+                            guidance = _inferred_page_full_notice(guidance, "invoices", page)
                     else:
                         guidance = build_empty_page_guidance(
                             "invoices", total_count=0, filtered_count=0, page=page,
@@ -235,10 +253,7 @@ async def managePatientBilling(
                     if receipts:
                         guidance = f"Showing {len(receipts)} receipt(s) on this page for this patient."
                         if api_has_more:
-                            guidance = build_truncation_warning(
-                                guidance, "receipts", api_has_more=True,
-                                limit_dropped=False, page=page,
-                            )
+                            guidance = _inferred_page_full_notice(guidance, "receipts", page)
                     else:
                         guidance = build_empty_page_guidance(
                             "receipts", total_count=0, filtered_count=0, page=page,

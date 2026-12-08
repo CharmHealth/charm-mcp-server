@@ -6,7 +6,9 @@ from datetime import date
 from api import CharmHealthAPIClient
 from common.utils import (
     build_params_from_locals,
+    failed_read_result,
     page_has_more,
+    read_failure,
     set_list_truncated,
     strip_empty_values,
 )
@@ -382,6 +384,11 @@ async def getPracticeInfo(
                     # 100 to match that case, for the same reason: this feeds scheduling/
                     # documentation decisions, not just a cosmetic count.
                     providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 100})
+                    # A failed read must not read as zero providers / a complete,
+                    # short list — same false-complete trap as the other sites this
+                    # PR touches (review finding on PR #51).
+                    if (reason := read_failure(providers_response)) is not None:
+                        return failed_read_result("providers", reason)
                     result["providers"] = _add_provider_name(providers_response.get("members") or [])
                     result["provider_count"] = len(result["providers"])
                     truncated = set_list_truncated(result, providers_response, returned=result["provider_count"])
@@ -402,6 +409,12 @@ async def getPracticeInfo(
                     # CH-2315: same per_page/page_context gap as the standalone "providers"
                     # case above — this fetch never read page_context either.
                     providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 100})
+                    # Same false-complete trap as the standalone "providers" case above —
+                    # a failed read must not read as zero providers (review finding on
+                    # PR #51). Fails the whole overview rather than silently reporting a
+                    # partial, wrongly-complete-looking one.
+                    if (reason := read_failure(providers_response)) is not None:
+                        return failed_read_result("providers (for practice overview)", reason)
                     result["providers"] = _add_provider_name(providers_response.get("members") or [])
                     result["provider_count"] = len(result["providers"])
                     # Reflects the providers section only — overview aggregates several
@@ -414,18 +427,33 @@ async def getPracticeInfo(
                     result["available_vitals"] = vitals_response.get("vitals") or []
                     result["vital_types_count"] = len(result["available_vitals"])
 
+                    templates_truncated = False
                     try:
                         templates_response = await client.get("/templates", params={"template_filter": "all_templates", "per_page": 100})
                         result["templates"] = templates_response.get("templates") or []
                         result["template_count"] = len(result["templates"])
+                        # Same per_page=100 cap as the standalone "templates" case, and it
+                        # was silently uncounted here before this fix — the top-level
+                        # list_truncated below reflected providers only, even though
+                        # templates can be truncated independently (review finding on
+                        # PR #51).
+                        templates_truncated = page_has_more(templates_response)
                     except Exception as e:
                         logger.warning(f"Could not fetch templates in overview: {e}")
                         result["templates"] = []
                         result["template_count"] = 0
 
+                    # ORed rather than overwritten: either section being truncated makes
+                    # the overview as a whole incomplete. The guidance below still names
+                    # which section(s), so "truncated somewhere" doesn't read as "providers
+                    # specifically" when it was actually templates, or both.
+                    result["list_truncated"] = providers_truncated or templates_truncated
+
                     guidance = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
                     if providers_truncated:
                         guidance += " WARNING: the providers section above is truncated — more providers exist than are shown. Use info_type='providers' or 'providers_by_privilege' for that list on its own."
+                    if templates_truncated:
+                        guidance += " WARNING: the templates section above is truncated — more templates exist than are shown. Use info_type='templates' for that list on its own, with page/per_page."
                     result["guidance"] = guidance
 
                 case "templates":

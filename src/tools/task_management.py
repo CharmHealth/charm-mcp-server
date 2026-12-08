@@ -10,7 +10,9 @@ from common.utils import (
     build_empty_page_guidance,
     build_params_from_locals,
     build_truncation_warning,
+    failed_read_result,
     page_has_more,
+    read_failure,
     set_list_truncated,
     strip_empty_values,
 )
@@ -188,6 +190,11 @@ async def manageTasks(
                         params["patient_id"] = patient_id
 
                     response = await client.get("/tasks", params=params)
+                    # Same reasoning as encounter_management.py's list action — a failed
+                    # read must not read as zero tasks / end of list (review finding on
+                    # PR #51).
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("tasks", reason)
                     tasks = response.get("tasks") or []
                     total_count = len(tasks)
 
