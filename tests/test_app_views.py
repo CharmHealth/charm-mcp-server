@@ -669,6 +669,37 @@ def test_note_list_shows_a_truncation_banner_when_flagged() -> None:
     assert "More notes exist" in blob
 
 
+# Claude's review on PR #51 (CH-2315): getPracticeInfo(info_type='providers') newly
+# sets list_truncated on this PR, but provider_list_view never got the banner
+# treatment the CH-2443/CH-2444 views did — same gap as allergy/supplement/recall/
+# note above, just surfaced a PR later because this view wasn't touched until now.
+
+def test_provider_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"providers": [{"provider_name": "Dr. Smith", "member_id": "p1"}],
+             "list_truncated": True},
+            "provider_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More providers exist" in blob
+
+
+def test_provider_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"providers": [{"provider_name": "Dr. Smith", "member_id": "p1"}],
+             "list_truncated": False},
+            "provider_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More providers exist" not in blob
+
+
 # CH-2315: appointment_list_view didn't get the CH-2443/CH-2444 banner treatment
 # either — same reasoning, a different widget. One check per return shape
 # (single-day table, multi-day sections) since the banner is applied after
