@@ -1210,7 +1210,21 @@ def facility_list_view(data: Dict[str, Any]) -> DataTable:
 
 
 def provider_list_view(data: Dict[str, Any]) -> DataTable:
-    return _list_view("provider_list", data)
+    view = _list_view("provider_list", data)
+    if data.get("list_truncated"):
+        banner = Alert(
+            variant="warning",
+            icon="circle-alert",
+            children=[
+                AlertTitle(content="More providers exist"),
+                AlertDescription(
+                    content="This is not the complete provider list — some providers are not "
+                            "shown. See this tool's guidance for how to see the rest."
+                ),
+            ],
+        )
+        return Column(gap=2, children=[banner, view])
+    return view
 
 
 # ── Details ───────────────────────────────────────────────────────────
