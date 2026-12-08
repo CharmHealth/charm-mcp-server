@@ -258,6 +258,18 @@ async def manageTasks(
                             f"Showing {total_count} tasks on this page; {filtered['filtered_count']} match the provided filters."
                             " Use action='add' to create new tasks, action='update' to modify existing tasks, or action='change_status' to update task status."
                         )
+                        if truncated:
+                            guidance = build_truncation_warning(
+                                guidance, "tasks", api_has_more=_api_has_more,
+                                limit_dropped=_limit_dropped, page=page,
+                            )
+                        response["guidance"] = guidance
+                    else:
+                        guidance = build_empty_page_guidance(
+                            "tasks", total_count=total_count, filtered_count=filtered["filtered_count"],
+                            page=page, api_has_more=_api_has_more, limit=limit,
+                            none_documented_msg="No tasks found matching the provided filters.",
+                        )
                         if filtered["filtered_count"] == 0 and total_count > 0 and eff_owner_filter:
                             # Isolate whether the owner filter itself matched nothing, rather than
                             # blaming it when status_filter/priority_filter are what zeroed out an
@@ -271,18 +283,7 @@ async def manageTasks(
                                     " asking provider's own tasks, use view='MyTasks' or view='AssignedToMe' instead of owner_filter;"
                                     " it's scoped to them automatically and doesn't require a matching ID."
                                 )
-                        if truncated:
-                            guidance = build_truncation_warning(
-                                guidance, "tasks", api_has_more=_api_has_more,
-                                limit_dropped=_limit_dropped, page=page,
-                            )
                         response["guidance"] = guidance
-                    else:
-                        response["guidance"] = build_empty_page_guidance(
-                            "tasks", total_count=total_count, filtered_count=filtered["filtered_count"],
-                            page=page, api_has_more=_api_has_more, limit=limit,
-                            none_documented_msg="No tasks found matching the provided filters.",
-                        )
                     return app_result(strip_empty_values(response), "task_list")
 
                 case "change_status":
