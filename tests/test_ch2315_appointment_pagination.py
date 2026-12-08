@@ -22,6 +22,7 @@ import json
 from datetime import date
 
 import pytest
+from fastmcp.exceptions import ToolError
 
 from tools import scheduling_tools
 
@@ -208,3 +209,28 @@ async def test_filters_emptying_a_non_empty_page_suggests_the_next_page(monkeypa
     assert result["filtered_count"] == 0
     assert "match the provided filters" in result["guidance"]
     assert "page=2" in result["guidance"]
+
+
+# ---------------------------------------------------------------------------
+# Claude's review on PR #51: client.get() returns {"error": ...} rather than
+# raising on a failed request — `.get("appointments", [])` would read that as
+# zero appointments, and set_list_truncated()/build_empty_page_guidance()
+# would then report a failed read as a complete, empty schedule.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_failed_read_surfaces_the_error_not_an_empty_schedule(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/appointments": {"error": "HTTP 503: Service Unavailable"}})
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await scheduling_tools.manageAppointments(
+            action="list",
+            start_date=date(2026, 9, 10),
+            end_date_range=date(2026, 9, 10),
+            facility_ids=FACILITY_ID,
+        )
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+    assert "list_truncated" not in payload

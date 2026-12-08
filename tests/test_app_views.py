@@ -897,3 +897,89 @@ def test_medication_list_shows_neutral_text_on_a_later_string_page() -> None:
 
     assert "No medications on the chart" not in blob
     assert "No medications on this page" in blob
+
+
+# Claude's review on PR #51 (CH-2315): task_list_view, encounter_list_view and
+# lab_list_view got the CH-2443/CH-2444 banner treatment but kept a hardcoded
+# "No X." empty message — self-contradicting when a filter empties a page that
+# the EHR reports has_more_page=true: "More tasks exist" directly above
+# "No tasks." An MCP Apps client rendering only the view could read that as
+# "no tasks" despite the banner immediately above it. Fixed with the same
+# _page_aware_empty_message() the CH-2444 views above already use.
+
+def test_task_list_shows_page_aware_text_not_contradicting_its_own_banner() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [], "total_count": 5, "list_truncated": True},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More tasks exist" in blob
+    assert "No tasks on this page" in blob
+    # The old hardcoded message read as "none exist at all" — contradicting
+    # the banner directly above it.
+    assert blob.count('"No tasks.') == 0
+
+
+def test_task_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [], "total_count": 0, "list_truncated": False},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No tasks." in blob
+
+
+def test_encounter_list_shows_page_aware_text_not_contradicting_its_own_banner() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [], "total_count": 5, "list_truncated": True},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More encounters exist" in blob
+    assert "No encounters on this page" in blob
+
+
+def test_encounter_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [], "total_count": 0, "list_truncated": False},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No encounters on file." in blob
+
+
+def test_lab_list_shows_page_aware_text_not_contradicting_its_own_banner() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [], "total_count": 5, "list_truncated": True},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More lab results exist" in blob
+    assert "No lab results on this page" in blob
+
+
+def test_lab_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [], "total_count": 0, "list_truncated": False},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No lab results available." in blob

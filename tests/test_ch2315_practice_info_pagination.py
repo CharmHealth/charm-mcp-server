@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from fastmcp.exceptions import ToolError
 
 from tools import core_tools
 
@@ -173,3 +174,58 @@ async def test_overview_single_page_providers_is_not_flagged(monkeypatch) -> Non
     assert result["list_truncated"] is False
     assert "WARNING" not in result["guidance"]
     assert result["provider_count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Claude's review on PR #51
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_providers_failed_read_surfaces_the_error_not_zero_providers(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/members": {"error": "HTTP 503: Service Unavailable"}})
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await core_tools.getPracticeInfo(info_type="providers")
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+    assert "list_truncated" not in payload
+
+
+@pytest.mark.asyncio
+async def test_overview_providers_failed_read_surfaces_the_error(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"error": "HTTP 503: Service Unavailable"},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": []},
+    })
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await core_tools.getPracticeInfo(info_type="overview")
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_overview_templates_truncation_is_also_reflected_and_named(monkeypatch) -> None:
+    """Claude's review on PR #51: the overview's top-level list_truncated only
+    reflected the providers fetch — templates also sends per_page=100 and never
+    read page_context, so a practice with >100 templates and <=100 providers
+    was told "Practice overview complete." with no warning at all."""
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(2), "page_context": {"has_more_page": False}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": [{"template_id": "t1"}], "page_context": {"has_more_page": True}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert result["list_truncated"] is True
+    assert "templates section" in result["guidance"]
+    assert "providers section" not in result["guidance"]

@@ -6,7 +6,9 @@ from datetime import date
 from api import CharmHealthAPIClient
 from common.utils import (
     build_params_from_locals,
+    failed_read_result,
     page_has_more,
+    read_failure,
     set_list_truncated,
     strip_empty_values,
     read_failure,
@@ -386,7 +388,10 @@ async def getPracticeInfo(
                     # 100 to match that case, for the same reason: this feeds scheduling/
                     # documentation decisions, not just a cosmetic count.
                     providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 100})
-                    if reason := read_failure(providers_response):
+                    # A failed read must not read as zero providers / a complete,
+                    # short list — same false-complete trap as the other sites this
+                    # PR touches (review finding on PR #51).
+                    if (reason := read_failure(providers_response)) is not None:
                         return failed_read_result("providers", reason)
                     result["providers"] = _add_provider_name(providers_response.get("members") or [])
                     result["provider_count"] = len(result["providers"])
@@ -414,12 +419,13 @@ async def getPracticeInfo(
                     ]
                     unavailable = []
                     providers_truncated = False
+                    templates_truncated = False
                     for key, count_key, endpoint, read_params, response_key in overview_reads:
                         try:
                             section_response = await client.get(endpoint, params=read_params)
                         except Exception as e:
                             section_response = {"error": str(e)}
-                        if reason := read_failure(section_response):
+                        if (reason := read_failure(section_response)) is not None:
                             logger.warning(f"Could not fetch {key} in overview: {reason}")
                             result[f"{key}_unavailable"] = True
                             unavailable.append(key)
@@ -437,8 +443,21 @@ async def getPracticeInfo(
                             # providers is known to paginate here. Named plainly in the guidance
                             # so it isn't read as covering the other sections too.
                             providers_truncated = set_list_truncated(result, section_response, returned=len(items))
+                        elif key == "templates":
+                            # Same per_page=100 cap as the standalone "templates" case, and it
+                            # was silently uncounted here before this fix — the top-level
+                            # list_truncated below reflected providers only, even though
+                            # templates can be truncated independently (review finding on
+                            # PR #51).
+                            templates_truncated = page_has_more(section_response)
                         result[key] = items
                         result[count_key] = len(items)
+
+                    # ORed rather than overwritten: either section being truncated makes
+                    # the overview as a whole incomplete. The guidance below still names
+                    # which section(s), so "truncated somewhere" doesn't read as "providers
+                    # specifically" when it was actually templates, or both.
+                    result["list_truncated"] = providers_truncated or templates_truncated
 
                     result["guidance"] = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
                     if unavailable:
@@ -448,6 +467,8 @@ async def getPracticeInfo(
                         )
                     if providers_truncated:
                         result["guidance"] += " WARNING: the providers section above is truncated — more providers exist than are shown. Use info_type='providers' or 'providers_by_privilege' for that list on its own."
+                    if templates_truncated:
+                        result["guidance"] += " WARNING: the templates section above is truncated — more templates exist than are shown. Use info_type='templates' for that list on its own, with page/per_page."
 
                 case "templates":
                     templates_response = await client.get("/templates", params={"template_filter": "all_templates", "per_page": 100})

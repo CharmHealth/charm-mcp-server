@@ -7,7 +7,9 @@ from common.utils import (
     build_empty_page_guidance,
     build_params_from_locals,
     build_truncation_warning,
+    failed_read_result,
     page_has_more,
+    read_failure,
     set_list_truncated,
     strip_empty_values,
 )
@@ -375,6 +377,12 @@ async def manageAppointments(
                         params["per_page"] = per_page
 
                     response = await client.get("/appointments", params=params)
+
+                    # A failed read must not be read as a complete, empty schedule —
+                    # same reasoning as encounter_management.py's list action (review
+                    # finding on PR #51).
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("appointments", reason)
 
                     appts = response.get("appointments") or []
                     total_count = len(appts)
