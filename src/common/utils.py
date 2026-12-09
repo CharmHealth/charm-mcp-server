@@ -22,6 +22,87 @@ def build_params_from_locals(locals_dict: Dict, exclude: List[str] = None) -> Di
     return params
 
 
+def set_list_truncated(
+    result: Dict[str, Any],
+    api_response: Dict[str, Any],
+    *,
+    returned: int,
+    fetched: Optional[int] = None,
+) -> bool:
+    """
+    Set result["list_truncated"] — "rows exist that you were not shown."
+
+    Two independent ways a list action hides rows, and either one counts:
+      1. The EHR reports further pages (page_context.has_more_page).
+      2. A client-side limit dropped rows from the page already fetched.
+
+    (2) is not hypothetical — patient_management.py's encounters read hit it:
+    encounters_limit=5 against a patient with 8 encounters came back with
+    has_more_page false and 3 rows silently dropped by the slice. A flag wired
+    to the API's pagination alone would have reported that list as complete.
+
+    The EHR serializes has_more_page as the STRING "true"/"false", not a JSON
+    boolean (PatientsAPIUtil.java:5216 does `hasMorePages+""`), so
+    bool(page_context.get("has_more_page")) reads "false" as True. The coercion
+    lives here so no call site has to remember it.
+
+    Args:
+        result: The dict to set the flag on (usually the mutated API response).
+        api_response: The raw API response carrying page_context.
+        returned: Number of rows actually handed back to the caller.
+        fetched: Number of rows available before any client-side limit was
+                 applied. Omit when the call site applies no limit.
+
+    Returns:
+        The flag, so callers can branch their guidance text on it.
+    """
+    page_context = api_response.get("page_context") or {}
+    has_more = str(page_context.get("has_more_page", "")).strip().lower() == "true"
+    dropped = fetched is not None and fetched > returned
+    result["list_truncated"] = bool(has_more or dropped)
+    return result["list_truncated"]
+
+
+def read_failure(response: Any) -> Optional[str]:
+    """Why a CharmHealthAPIClient read failed, or None when it succeeded.
+
+    The client returns {"error": "HTTP 503: ..."} instead of raising, so a
+    caller that goes straight to `response.get("medications", [])` turns a
+    failed read into "no medications" (Vibhu, PR #46 review). Check this
+    first. A bare list (some endpoints answer with one) is a success. The
+    text is capped because it is the backend's own message and can be long.
+    """
+    if response is None:
+        return "no response"
+    if isinstance(response, dict) and response.get("error"):
+        return str(response["error"])[:200]
+    return None
+
+
+def failed_read_result(what: str, reason: str) -> Dict[str, Any]:
+    """The error a list read returns when its only read failed.
+
+    Return this immediately, before computing list_truncated or guidance from
+    the (failed) response — a failed fetch must not read as an empty or
+    complete list.
+    """
+    # A 4xx other than 429 fails the same way on retry: it is a wrong id or a
+    # missing parameter. Only a 5xx, a 429 or a network error is worth retrying.
+    match = re.match(r"HTTP (\d{3})", reason)
+    status = int(match.group(1)) if match else None
+    if status is not None and 400 <= status < 500 and status != 429:
+        advice = (
+            "The request was rejected, so retrying won't help. Check the ids and "
+            "parameters (findPatients or getPracticeInfo can confirm them)."
+        )
+    else:
+        advice = "This is likely temporary. Retry; don't treat this as none."
+    return {
+        "error": f"Could not read {what}: {reason}",
+        "guidance": f"The {what} read failed, so it is not known what is there. {advice}",
+    }
+
+
 def strip_empty_values(data: Any, preserve_empty_lists: bool = True) -> Any:
     """
     Recursively remove empty values from API responses to reduce LLM token usage.
