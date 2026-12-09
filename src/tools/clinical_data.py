@@ -13,9 +13,12 @@ class VitalEntry(BaseModel):
     vital_unit: str = Field(default="", description="Unit of measurement (e.g., 'ft', 'ins', 'lbs', 'mmHg')")
 from api import CharmHealthAPIClient
 from common.utils import (
+    build_empty_page_guidance,
     build_params_from_locals,
+    build_truncation_warning,
     failed_read_result,
     get_error_response,
+    page_has_more,
     read_failure,
     set_list_truncated,
     strip_empty_values,
@@ -100,6 +103,15 @@ async def managePatientVitals(
         try:
             match action:
                 case "list":
+                    # CH-2315: deliberately not paginated. ChartsAPIHandler.fetchPatientVitals
+                    # (~ChartsAPIHandler.java:948) delegates to ConsultationUtil.
+                    # getHealthVitalsForPatient with no Range/setRange call anywhere in that
+                    # path — confirmed by reading the EHR backend source directly, not
+                    # inferred from a sandbox response (a page that merely isn't full looks
+                    # identical to a genuinely unpaginated endpoint). The EHR returns every
+                    # vital entry for the patient; no list_truncated here is correct, not a
+                    # gap. Don't "fix" this into paginating without re-confirming against the
+                    # backend first.
                     response = await client.get(f"/patients/{patient_id}/vitals", params={})
 
                     entries = response.get("vitals") or []
@@ -423,6 +435,39 @@ async def _find_medication_by_id(
     return None, None
 
 
+# CH-2444 made it possible to reach a supplement on page 2+ via action="list"
+# (same generic-engine pagination the medication branch above already handles
+# for update/discontinue) — the lookups below only ever fetched page 1 before
+# this helper. Mirrors _find_medication_by_id's page walk, including its
+# get_error_response() check (CH-2444 review) — a failed page must stop the
+# walk and surface the error, not be read as "this page had no match".
+async def _find_supplement_by_id(
+    client: CharmHealthAPIClient,
+    patient_id: str,
+    record_id: str,
+    *,
+    verify_guidance: Optional[str] = None,
+    max_pages: int = 20,
+) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Returns (supplement, error). When error is not None, return it immediately."""
+    page = 1
+    while page <= max_pages:
+        resp = await client.get(f"/patients/{patient_id}/supplements", params={"page": page})
+        if (err := get_error_response(resp, "supplement", record_id, verify_guidance=verify_guidance)):
+            return None, err
+        supps = resp.get("supplements", [])
+        match = next(
+            (s for s in supps if str(s.get("supplement_id") or s.get("patient_supplement_id")) == str(record_id)),
+            None,
+        )
+        if match:
+            return match, None
+        if not page_has_more(resp):
+            return None, None
+        page += 1
+    return None, None
+
+
 @clinical_data_mcp.tool(app=True)
 @with_tool_metrics()
 async def managePatientDrugs(
@@ -493,7 +538,7 @@ async def managePatientDrugs(
     List filters:
     - status_filter: e.g., status_filter="active"
     - limit: e.g., limit=25
-    - page / per_page (medications only): the EHR paginates medications server-side at 50 rows per page by default (per_page must be 1-100, page must be 1 or greater). A medication list result carries list_truncated — when it is true the patient has MORE medications than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete medication list (e.g. interaction or duplicate-therapy checks); dedupe combined pages by patient_medication_id first, since adjacent pages are not guaranteed not to overlap. per_page raises the page size.
+    - page / per_page: the EHR paginates medications and supplements server-side (medications: 50 rows/page default via a hand-written range; supplements: 50 rows/page default via the generic report engine); per_page must be 1-100, page must be 1 or greater. A list result carries list_truncated — when it is true the patient has MORE items than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete list (e.g. interaction or duplicate-therapy checks for medications); dedupe combined pages by patient_medication_id first, since adjacent pages are not guaranteed not to overlap. per_page raises the page size.
     For medications: Use clear directions like "Take 1 tablet by mouth twice daily with food". comments is NOT supported for medications (confirmed live — the API rejects it); it's silently dropped with a WARNING in guidance if provided. Use directions or managePatientNotes() instead.
     For supplements: Provide dosage as integer (e.g., 5) and use strength for units (e.g., "500mg")
     route/dose_form/dosage_unit must be one of CharmHealth's fixed catalog values (e.g. route="oral", dose_form="tablet", dosage_unit="mg") — invalid values are rejected before the API is called.
@@ -568,107 +613,148 @@ async def managePatientDrugs(
                         response = await client.get(f"/patients/{patient_id}/medications", params=list_params)
                         if (reason := read_failure(response)) is not None:
                             return failed_read_result("this patient's medications", reason)
-                        if response.get("medications"):
-                            meds = response.get("medications", [])
-                            # The size of THIS PAGE, not the patient's medication total —
-                            # the EHR sends no grand total. Kept under its existing name for
-                            # wire compatibility; list_truncated below is what a caller
-                            # should branch on.
-                            total_count = len(meds)
+                        meds = response.get("medications") or []
+                        # The size of THIS PAGE, not the patient's medication total —
+                        # the EHR sends no grand total. Kept under its existing name for
+                        # wire compatibility; list_truncated below is what a caller
+                        # should branch on.
+                        total_count = len(meds)
 
-                            wrappers = []
-                            for m in meds:
-                                derived_status = "active" if m.get("is_active") else "inactive"
-                                wrappers.append({**(m or {}), "_orig": m, "status": derived_status})
+                        wrappers = []
+                        for m in meds:
+                            derived_status = "active" if m.get("is_active") else "inactive"
+                            wrappers.append({**(m or {}), "_orig": m, "status": derived_status})
 
-                            filters: Dict[str, Any] = {}
-                            if status_filter:
-                                filters["status"] = status_filter
+                        filters: Dict[str, Any] = {}
+                        if status_filter:
+                            filters["status"] = status_filter
 
-                            filtered = filter_items(wrappers, filters=filters or None, limit=limit)
-                            response["medications"] = [w.get("_orig", w) for w in filtered["items"]]
-                            response["total_count"] = total_count
-                            response["filtered_count"] = filtered["filtered_count"]
+                        filtered = filter_items(wrappers, filters=filters or None, limit=limit)
+                        response["medications"] = [w.get("_orig", w) for w in filtered["items"]]
+                        response["total_count"] = total_count
+                        response["filtered_count"] = filtered["filtered_count"]
 
-                            active_meds = [med for med in response["medications"] if med.get("is_active")]
-                            truncated = set_list_truncated(
-                                response,
-                                response,
-                                returned=len(response["medications"]),
-                                fetched=filtered["filtered_count"],
-                            )
+                        active_meds = [med for med in response["medications"] if med.get("is_active")]
+                        med_count = len(response["medications"])
+                        # Computed unconditionally so list_truncated is always present,
+                        # even on an empty page (CH-2444 review).
+                        truncated = set_list_truncated(
+                            response,
+                            response,
+                            returned=med_count,
+                            fetched=filtered["filtered_count"],
+                        )
+                        _api_has_more = page_has_more(response)
+                        _limit_dropped = filtered["filtered_count"] > med_count
+
+                        if med_count > 0:
                             guidance = (
                                 f"Showing {len(response['medications'])} of {total_count} medications on this page;"
                                 f" {filtered['filtered_count']} match the provided filters"
                                 f" ({len(active_meds)} active in returned list)."
                             )
                             if truncated:
-                                # Two distinct, independent causes — say the one(s) that
-                                # actually apply, not a one-size-fits-all "pass page=2".
-                                # The API has more pages (page_context.has_more_page) and
-                                # the client-side `limit` dropping rows from THIS page are
-                                # different problems with different fixes: paging forward
-                                # does nothing for a limit-drop (the hidden rows are on the
-                                # page you already have), and re-suggesting page=2 to a
-                                # caller already on page=3+ just repeats a page they've seen.
-                                _page_ctx = response.get("page_context") or {}
-                                _api_has_more = str(_page_ctx.get("has_more_page", "")).strip().lower() == "true"
-                                _limit_dropped = filtered["filtered_count"] > len(response["medications"])
-                                guidance += (
-                                    " WARNING: this is NOT the patient's complete medication list — more medications exist"
-                                    " than are shown here."
+                                guidance = build_truncation_warning(
+                                    guidance, "medications", api_has_more=_api_has_more,
+                                    limit_dropped=_limit_dropped, page=page,
                                 )
-                                if _api_has_more:
-                                    guidance += f" Pass page={(page or 1) + 1} to read the rest."
-                                if _limit_dropped:
-                                    guidance += (
-                                        " Some medications were also hidden by the limit filter — raise or remove limit to"
-                                        " see them; paging will not surface rows cut by limit."
-                                    )
                                 guidance += (
                                     " Do not state a medication count or rule out an interaction/duplicate therapy from"
                                     " this page alone. If you combine rows across pages, dedupe by patient_medication_id"
                                     " first — adjacent pages are not guaranteed not to overlap."
                                 )
                             guidance += " Check managePatientAllergies() before prescribing new drugs."
-                            response["guidance"] = guidance
-                    else:
-                        # Get supplements
-                        response = await client.get(f"/patients/{patient_id}/supplements")
-                        if response.get("supplements"):
-                            supps = response.get("supplements", [])
-                            total_count = len(supps)
-
-                            # Canonical display-name field (additive,
-                            # J13/CH-695): supplements use supplement_name
-                            # instead of drug_name — cortex's entity-cache
-                            # convention only looks for drug_name for this
-                            # entity type, so expose it here too rather than
-                            # teaching cortex a second field name.
-                            for s in supps:
-                                if isinstance(s, dict) and "supplement_name" in s:
-                                    s.setdefault("drug_name", s["supplement_name"])
-
-                            wrappers = []
-                            for s in supps:
-                                derived_status = str((s or {}).get("status", "")).casefold()
-                                wrappers.append({**(s or {}), "_orig": s, "status": derived_status})
-
-                            filters: Dict[str, Any] = {}
-                            if status_filter:
-                                filters["status"] = str(status_filter).casefold()
-
-                            filtered = filter_items(wrappers, filters=filters or None, limit=limit)
-                            response["supplements"] = [w.get("_orig", w) for w in filtered["items"]]
-                            response["total_count"] = total_count
-                            response["filtered_count"] = filtered["filtered_count"]
-
-                            active_supps = [s for s in response["supplements"] if str(s.get("status", "")).casefold() == "active"]
-                            response["guidance"] = (
-                                f"Patient has {total_count} total supplements/vitamins; {filtered['filtered_count']} match the provided filters"
-                                f" ({len(active_supps)} active in returned list). Use action='add' to document new supplements."
+                        else:
+                            # Empty result here isn't always "patient has no medications" —
+                            # page > 1 past the last page, or status_filter removing every
+                            # row, both land here too (CH-2444 review, Vibhu).
+                            guidance = build_empty_page_guidance(
+                                "medications", total_count=total_count, filtered_count=filtered["filtered_count"],
+                                page=page, api_has_more=_api_has_more, limit=limit,
+                                none_documented_msg=(
+                                    "No medications documented. Check managePatientAllergies() before"
+                                    " prescribing new drugs."
+                                ),
                             )
-                    
+                        response["guidance"] = guidance
+                    else:
+                        # /patients/{id}/supplements paginates server-side via the
+                        # generic ReportSelectQuery engine, defaulting to 50 rows/page,
+                        # and writes page_context.has_more_page on every response —
+                        # same engine allergies/quicknotes/recalls use, NOT the
+                        # hand-written Range the medication branch above uses.
+                        list_params = {}
+                        if page is not None:
+                            list_params["page"] = page
+                        if per_page is not None:
+                            list_params["per_page"] = per_page
+                        response = await client.get(f"/patients/{patient_id}/supplements", params=list_params)
+                        if (reason := read_failure(response)) is not None:
+                            return failed_read_result("this patient's supplements", reason)
+                        supps = response.get("supplements") or []
+                        total_count = len(supps)
+
+                        # Canonical display-name field (additive,
+                        # J13/CH-695): supplements use supplement_name
+                        # instead of drug_name — cortex's entity-cache
+                        # convention only looks for drug_name for this
+                        # entity type, so expose it here too rather than
+                        # teaching cortex a second field name.
+                        for s in supps:
+                            if isinstance(s, dict) and "supplement_name" in s:
+                                s.setdefault("drug_name", s["supplement_name"])
+
+                        wrappers = []
+                        for s in supps:
+                            derived_status = str((s or {}).get("status", "")).casefold()
+                            wrappers.append({**(s or {}), "_orig": s, "status": derived_status})
+
+                        filters: Dict[str, Any] = {}
+                        if status_filter:
+                            filters["status"] = str(status_filter).casefold()
+
+                        filtered = filter_items(wrappers, filters=filters or None, limit=limit)
+                        response["supplements"] = [w.get("_orig", w) for w in filtered["items"]]
+                        response["total_count"] = total_count
+                        response["filtered_count"] = filtered["filtered_count"]
+
+                        active_supps = [s for s in response["supplements"] if str(s.get("status", "")).casefold() == "active"]
+                        supp_count = len(response["supplements"])
+                        # Computed unconditionally so list_truncated is always present,
+                        # even on an empty page (CH-2444 review).
+                        truncated = set_list_truncated(
+                            response,
+                            response,
+                            returned=supp_count,
+                            fetched=filtered["filtered_count"],
+                        )
+                        _api_has_more = page_has_more(response)
+                        _limit_dropped = filtered["filtered_count"] > supp_count
+
+                        if supp_count > 0:
+                            guidance = (
+                                f"Showing {total_count} supplements on this page; {filtered['filtered_count']} match the provided filters"
+                                f" ({len(active_supps)} active in returned list)."
+                            )
+                            if truncated:
+                                guidance = build_truncation_warning(
+                                    guidance, "supplements", api_has_more=_api_has_more,
+                                    limit_dropped=_limit_dropped, page=page,
+                                )
+                            guidance += " Use action='add' to document new supplements."
+                        else:
+                            # Empty result here isn't always "patient has no supplements" —
+                            # page > 1 past the last page, or status_filter removing every
+                            # row, both land here too (CH-2444 review).
+                            guidance = build_empty_page_guidance(
+                                "supplements", total_count=total_count, filtered_count=filtered["filtered_count"],
+                                page=page, api_has_more=_api_has_more, limit=limit,
+                                none_documented_msg=(
+                                    "No supplements/vitamins documented. Use action='add' to document new supplements."
+                                ),
+                            )
+                        response["guidance"] = guidance
+
                     # From substance_type, not the payload: strip_empty_values
                     # drops an empty supplements list, so a patient with none
                     # would otherwise be shown "No medications on the chart."
@@ -885,21 +971,16 @@ async def managePatientDrugs(
                         if response.get("medications"):
                             response["guidance"] = f"Medication {record_id} updated successfully. Changes are now active in the patient's medication profile."
                     else:
-                        # GET current supplement to carry supplement_name — API rejects the PUT without it
-                        current_resp = await client.get(f"/patients/{patient_id}/supplements")
-                        if (err := get_error_response(
-                            current_resp, "supplement", record_id,
+                        # GET current supplement to carry supplement_name — API rejects the
+                        # PUT without it. Walks every page, not just the first — action="list"
+                        # can point a caller at a record on page 2+ (CH-2444), and this lookup
+                        # must be able to find it too.
+                        current_supp, lookup_error = await _find_supplement_by_id(
+                            client, patient_id, record_id,
                             verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad supplement record_id. Verify the patient_id with findPatients(), then action='list' to recheck the supplement.",
-                        )):
-                            return err
-                        current_supps = current_resp.get("supplements", [])
-                        current_supp = next(
-                            (
-                                s for s in current_supps
-                                if str(s.get("supplement_id") or s.get("patient_supplement_id")) == str(record_id)
-                            ),
-                            None,
                         )
+                        if lookup_error:
+                            return lookup_error
                         if not current_supp:
                             return {
                                 "error": f"Supplement record {record_id} not found",
@@ -973,21 +1054,15 @@ async def managePatientDrugs(
                         if response.get("medications"):
                             response["guidance"] = f"Medication {record_id} discontinued. Patient should stop taking this medication. Document discontinuation reason in next encounter with manageEncounter()."
                     else:
-                        # GET current supplement to carry supplement_name — API rejects the PUT without it
-                        current_resp = await client.get(f"/patients/{patient_id}/supplements")
-                        if (err := get_error_response(
-                            current_resp, "supplement", record_id,
+                        # GET current supplement to carry supplement_name — API rejects the
+                        # PUT without it. Walks every page (CH-2444), same as the update
+                        # branch above.
+                        current_supp, lookup_error = await _find_supplement_by_id(
+                            client, patient_id, record_id,
                             verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad supplement record_id. Verify the patient_id with findPatients(), then action='list' to recheck the supplement.",
-                        )):
-                            return err
-                        current_supps = current_resp.get("supplements", [])
-                        current_supp = next(
-                            (
-                                s for s in current_supps
-                                if str(s.get("supplement_id") or s.get("patient_supplement_id")) == str(record_id)
-                            ),
-                            None,
                         )
+                        if lookup_error:
+                            return lookup_error
                         if not current_supp:
                             return {
                                 "error": f"Supplement record {record_id} not found",
@@ -1038,7 +1113,9 @@ async def managePatientAllergies(
     severity_filter: Optional[str] = None,
     type_filter: Optional[str] = None,
     limit: Optional[int] = None,
-    
+    page: Optional[int] = None,
+    per_page: Optional[int] = None,
+
     ctx: Context = None,
 ) -> Dict[str, Any]:
     """
@@ -1066,6 +1143,7 @@ async def managePatientAllergies(
     - severity_filter: e.g., severity_filter="Severe"
     - type_filter: e.g., type_filter="Drug"
     - limit: e.g., limit=50
+    - page / per_page: the EHR paginates allergies server-side at 50 rows per page by default. An allergy list result carries list_truncated — when it is true the patient has MORE allergies than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete allergy list. per_page raises the page size.
 
     When required parameters are missing, ask the user to provide the specific values rather than proceeding with defaults or auto-generated values.
     </instructions>
@@ -1082,40 +1160,89 @@ async def managePatientAllergies(
         try:
             match action:
                 case "list":
-                    response = await client.get(f"/patients/{patient_id}/allergies")
-                    if response.get("allergies"):
-                        allergies = response.get("allergies", [])
-                        total_count = len(allergies)
+                    # /patients/{id}/allergies paginates server-side via the generic
+                    # ReportSelectQuery engine (APIRequestByGet.xml's <PageContext>
+                    # block), defaulting to 50 rows/page, and writes
+                    # page_context.has_more_page on every response. This is the SAME
+                    # generic engine supplements/quicknotes/recalls use — NOT the
+                    # hand-written Range managePatientDrugs's medication branch uses.
+                    list_params: Dict[str, Any] = {}
+                    if page is not None:
+                        list_params["page"] = page
+                    if per_page is not None:
+                        list_params["per_page"] = per_page
+                    response = await client.get(f"/patients/{patient_id}/allergies", params=list_params)
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("this patient's allergies", reason)
+                    allergies = response.get("allergies") or []
+                    # The size of THIS PAGE, not the patient's allergy total — kept
+                    # under its existing name for wire compatibility; list_truncated
+                    # below is what a caller should branch on.
+                    total_count = len(allergies)
 
-                        wrappers = []
-                        for a in allergies:
-                            wrappers.append({
-                                **(a or {}),
-                                "_orig": a,
-                                "allergy_type": (a or {}).get("allergy_type") or (a or {}).get("type"),
-                            })
+                    wrappers = []
+                    for a in allergies:
+                        wrappers.append({
+                            **(a or {}),
+                            "_orig": a,
+                            "allergy_type": (a or {}).get("allergy_type") or (a or {}).get("type"),
+                        })
 
-                        filters: Dict[str, Any] = {}
-                        if severity_filter:
-                            filters["severity"] = severity_filter
-                        if type_filter:
-                            filters["allergy_type"] = type_filter
+                    filters: Dict[str, Any] = {}
+                    if severity_filter:
+                        filters["severity"] = severity_filter
+                    if type_filter:
+                        filters["allergy_type"] = type_filter
 
-                        filtered = filter_items(wrappers, filters=filters or None, limit=limit)
-                        response["allergies"] = [w.get("_orig", w) for w in filtered["items"]]
-                        response["total_count"] = total_count
-                        response["filtered_count"] = filtered["filtered_count"]
+                    filtered = filter_items(wrappers, filters=filters or None, limit=limit)
+                    response["allergies"] = [w.get("_orig", w) for w in filtered["items"]]
+                    response["total_count"] = total_count
+                    response["filtered_count"] = filtered["filtered_count"]
 
-                        allergy_count = len(response["allergies"])
-                        severe_allergies = [a for a in response["allergies"] if str(a.get("severity", "")).lower() in ["severe", "life-threatening"]]
-                        
-                        guidance = f"Patient has {allergy_count} documented allergies"
+                    allergy_count = len(response["allergies"])
+                    severe_allergies = [a for a in response["allergies"] if str(a.get("severity", "")).lower() in ["severe", "life-threatening"]]
+
+                    # Computed unconditionally — not just when allergy_count > 0 — so
+                    # list_truncated is always present, even on an empty page
+                    # (CH-2444 review: it was previously absent there entirely).
+                    truncated = set_list_truncated(
+                        response,
+                        response,
+                        returned=allergy_count,
+                        fetched=filtered["filtered_count"],
+                    )
+                    _api_has_more = page_has_more(response)
+                    _limit_dropped = filtered["filtered_count"] > allergy_count
+
+                    if allergy_count > 0:
+                        guidance = f"Showing {allergy_count} {'allergy' if allergy_count == 1 else 'allergies'} on this page"
                         if severe_allergies:
                             guidance += f", including {len(severe_allergies)} severe/life-threatening allergies"
-                        guidance += ". CRITICAL: Review all allergies before prescribing with manageMedications() or managePatientDrugs()."
-                        response["guidance"] = guidance
+                        if truncated:
+                            guidance = build_truncation_warning(
+                                guidance, "allergies", api_has_more=_api_has_more,
+                                limit_dropped=_limit_dropped, page=page,
+                            )
+                            guidance += " Do not rule out an allergy from this page alone."
+                        # rstrip, not a bare append — the truncated branch above already
+                        # ends in "." (Vibhu's review: this was producing ".." when
+                        # truncated: "...alone.. CRITICAL: ...").
+                        guidance = guidance.rstrip(".") + ". CRITICAL: Review all allergies before prescribing with manageMedications() or managePatientDrugs()."
                     else:
-                        response["guidance"] = "No allergies documented. Before prescribing medications, confirm with patient if they have any known allergies."
+                        # An empty result here does NOT always mean "patient has no
+                        # allergies" — page > 1 past the last page, or severity_filter/
+                        # type_filter removing every row, both land here too. Saying
+                        # "no allergies documented" for either is a false negative on
+                        # a safety-critical check (CH-2444 review).
+                        guidance = build_empty_page_guidance(
+                            "allergies", total_count=total_count, filtered_count=filtered["filtered_count"],
+                            page=page, api_has_more=_api_has_more, limit=limit,
+                            none_documented_msg=(
+                                "No allergies documented. Before prescribing medications, confirm with"
+                                " patient if they have any known allergies."
+                            ),
+                        )
+                    response["guidance"] = guidance
                     return app_result(strip_empty_values(response), "allergy_list")
                     
                 case "add":
@@ -1315,7 +1442,15 @@ async def managePatientDiagnoses(
                     endpoint = f"/patients/{patient_id}/diagnoses"
                     if params:
                         endpoint += "?" + "&".join([f"{k}={v}" for k, v in params.items()])
-                    
+
+                    # CH-2315: deliberately not paginated. DiagnosisAPIHandler.java:164 sets
+                    # sq.setRange(new Range(0, -1)) — this codebase's explicit "no limit"
+                    # idiom, confirmed by reading the EHR backend source directly, not
+                    # inferred from a sandbox response (a page that merely isn't full looks
+                    # identical to a genuinely unpaginated endpoint). The EHR returns every
+                    # diagnosis for the patient; no list_truncated here is correct, not a
+                    # gap. Don't "fix" this into paginating without re-confirming against the
+                    # backend first.
                     response = await client.get(endpoint)
                     diagnoses = response.get("diagnoses") or response.get("patient_diagnoses") or []
                     total_count = len(diagnoses)
