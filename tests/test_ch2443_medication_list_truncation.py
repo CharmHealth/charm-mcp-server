@@ -157,7 +157,7 @@ async def test_case2_single_page_is_not_flagged_and_guidance_is_unchanged(monkey
 
     assert result["list_truncated"] is False
     assert "WARNING" not in result["guidance"]
-    assert "Showing 3 medications on this page" in result["guidance"]
+    assert "Showing 3 of 3 medications on this page" in result["guidance"]
 
 
 @pytest.mark.asyncio
@@ -230,6 +230,70 @@ async def test_per_page_is_passed_through_to_the_api(monkeypatch) -> None:
     endpoint, params = fake.get_calls[0]
     assert endpoint == "/patients/p1/medications"
     assert params == {"per_page": 100}
+
+
+@pytest.mark.asyncio
+async def test_per_page_zero_is_rejected_instead_of_masking_truncation(monkeypatch) -> None:
+    """Vibhu, PR #46 review: per_page=0 comes back from the EHR as medications:
+    [] with has_more_page "true" -- since list_truncated/guidance are only built
+    in the non-empty branch, that silently read as "no medications" instead of
+    the truncation it actually is. Reject it before the call instead."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {"medications": [], "page_context": {"has_more_page": "true"}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="list", patient_id="p1", substance_type="medication", per_page=0,
+        )
+
+    assert "per_page" in json.loads(str(exc_info.value))["error"]
+    assert fake.get_calls == []  # rejected before ever calling the EHR
+
+
+@pytest.mark.asyncio
+async def test_per_page_over_cap_is_rejected(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={})
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError):
+        await clinical_data.managePatientDrugs(
+            action="list", patient_id="p1", substance_type="medication", per_page=101,
+        )
+
+    assert fake.get_calls == []
+
+
+@pytest.mark.asyncio
+async def test_page_below_one_is_rejected(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={})
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_data.managePatientDrugs(
+            action="list", patient_id="p1", substance_type="medication", page=0,
+        )
+
+    assert "page" in json.loads(str(exc_info.value))["error"]
+    assert fake.get_calls == []
+
+
+@pytest.mark.asyncio
+async def test_showing_count_reflects_limit_not_the_full_page(monkeypatch) -> None:
+    """Vibhu, PR #46 review: with limit=10 on a page of 13, the caller gets 10
+    rows but the guidance said "Showing 13 medications on this page"."""
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/medications": {"medications": _meds(13), "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await clinical_data.managePatientDrugs(
+        action="list", patient_id="p1", substance_type="medication", limit=10,
+    ))
+
+    assert len(result["medications"]) == 10
+    assert "Showing 10 of 13 medications on this page" in result["guidance"]
 
 
 @pytest.mark.asyncio

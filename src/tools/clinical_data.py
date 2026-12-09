@@ -493,7 +493,7 @@ async def managePatientDrugs(
     List filters:
     - status_filter: e.g., status_filter="active"
     - limit: e.g., limit=25
-    - page / per_page (medications only): the EHR paginates medications server-side at 50 rows per page by default. A medication list result carries list_truncated — when it is true the patient has MORE medications than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete medication list (e.g. interaction or duplicate-therapy checks). per_page raises the page size.
+    - page / per_page (medications only): the EHR paginates medications server-side at 50 rows per page by default (per_page must be 1-100, page must be 1 or greater). A medication list result carries list_truncated — when it is true the patient has MORE medications than the ones returned, and the counts in the guidance describe the returned page, NOT the patient's total. Pass page=2, page=3, ... to read the rest before drawing any conclusion about the patient's complete medication list (e.g. interaction or duplicate-therapy checks); dedupe combined pages by patient_medication_id first, since adjacent pages are not guaranteed not to overlap. per_page raises the page size.
     For medications: Use clear directions like "Take 1 tablet by mouth twice daily with food". comments is NOT supported for medications (confirmed live — the API rejects it); it's silently dropped with a WARNING in guidance if provided. Use directions or managePatientNotes() instead.
     For supplements: Provide dosage as integer (e.g., 5) and use strength for units (e.g., "500mg")
     route/dose_form/dosage_unit must be one of CharmHealth's fixed catalog values (e.g. route="oral", dose_form="tablet", dosage_unit="mg") — invalid values are rejected before the API is called.
@@ -544,6 +544,22 @@ async def managePatientDrugs(
                         # driven by <PageContext> in APIRequestByGet.xml that allergies /
                         # supplements / quicknotes / recalls go through: different defaults,
                         # no shared row cap. Don't assume parity between the two.
+                        #
+                        # Both params go to the EHR unvalidated otherwise. A per_page=0 in
+                        # particular comes back as medications: [] with has_more_page "true" —
+                        # since list_truncated/guidance are only built in the non-empty branch
+                        # below, that silently reads as "patient has no medications" instead of
+                        # the truncation it actually is (Vibhu, PR #46 review).
+                        if page is not None and page < 1:
+                            return {
+                                "error": f"page={page} is not valid",
+                                "guidance": "page must be 1 or greater.",
+                            }
+                        if per_page is not None and not (1 <= per_page <= 100):
+                            return {
+                                "error": f"per_page={per_page} is not valid",
+                                "guidance": "per_page must be between 1 and 100.",
+                            }
                         list_params: Dict[str, Any] = {}
                         if page is not None:
                             list_params["page"] = page
@@ -582,7 +598,8 @@ async def managePatientDrugs(
                                 fetched=filtered["filtered_count"],
                             )
                             guidance = (
-                                f"Showing {total_count} medications on this page; {filtered['filtered_count']} match the provided filters"
+                                f"Showing {len(response['medications'])} of {total_count} medications on this page;"
+                                f" {filtered['filtered_count']} match the provided filters"
                                 f" ({len(active_meds)} active in returned list)."
                             )
                             if truncated:
