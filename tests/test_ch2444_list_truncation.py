@@ -98,11 +98,25 @@ async def test_case1_allergies_truncated_page_warns_and_page_param_fetches_next(
     assert result["list_truncated"] is True
     assert "NOT the patient's complete" in result["guidance"]
     assert "documented allergies" not in result["guidance"]  # never states page count as the total
+    assert ".." not in result["guidance"]  # Vibhu's review: "...alone.. CRITICAL" double period
 
     await clinical_data.managePatientAllergies(action="list", patient_id="p1", page=2)
     endpoint, params = fake.get_calls[-1]
     assert endpoint == "/patients/p1/allergies"
     assert params == {"page": 2}
+
+
+@pytest.mark.asyncio
+async def test_allergies_single_result_uses_singular_noun(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/patients/p1/allergies": {"allergies": _allergies(1), "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, clinical_data, fake)
+
+    result = _payload(await clinical_data.managePatientAllergies(action="list", patient_id="p1"))
+
+    assert "Showing 1 allergy on this page" in result["guidance"]
+    assert "1 allergies" not in result["guidance"]
 
 
 @pytest.mark.asyncio
@@ -731,3 +745,68 @@ async def test_medications_filtered_to_zero_on_nonempty_page_mentions_filters(mo
 
     assert "Showing 0 medications" not in result["guidance"]
     assert "match the provided filters" in result["guidance"]
+
+
+# ---------------------------------------------------------------------------
+# managePatientLabs(action="list") — Vibhu's second PR #47 review: labs was new
+# in this PR (not in the ticket) and got the same read_failure/truncation
+# treatment, but with three of its own bugs — labs pages via start_index/
+# no_of_records, not page, so the generic helpers' "page=N+1" wording is wrong
+# here, and the next start_index was computed from the post-filter/limit
+# result_count instead of the response's own page_context. patient_id is
+# int(...)-coerced for this endpoint, so fixtures use a numeric string.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_labs_list_surfaces_backend_error_instead_of_empty_result(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/labs/results": {"error": "upstream timeout"}})
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    from fastmcp.exceptions import ToolError
+    with pytest.raises(ToolError) as exc_info:
+        await clinical_support.managePatientLabs(action="list", patient_id="1")
+
+    assert "upstream timeout" in str(exc_info.value)
+    assert "No lab results found" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_labs_truncated_next_start_index_uses_page_context_not_post_limit_count(monkeypatch) -> None:
+    # 25 raw rows, has_more_page true, but limit=5 cuts the returned page down to 5 —
+    # the next start_index must be derived from page_context's own start_index/
+    # no_of_records (0 + 25 = 25), not from the 5 rows actually returned.
+    fake = _FakeAPIClient(get_responses={
+        "/labs/results": {
+            "lab_results": [{"lab_order_id": str(i), "test_name": f"Test {i}"} for i in range(25)],
+            "page_context": {"has_more_page": "true", "start_index": 0, "no_of_records": 25},
+        },
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientLabs(action="list", patient_id="1", limit=5))
+
+    assert "start_index=25" in result["guidance"]
+    assert "start_index=5" not in result["guidance"]
+    assert "page=" not in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_labs_filtered_to_empty_on_nonempty_page_suggests_start_index_not_page(monkeypatch) -> None:
+    # from_date filters out every row on an otherwise non-empty page — the
+    # empty-page guidance must not say "try page=2" (labs ignores `page`).
+    fake = _FakeAPIClient(get_responses={
+        "/labs/results": {
+            "lab_results": [{"lab_order_id": "1", "test_name": "CBC", "date": "2020-01-01"}],
+            "page_context": {"has_more_page": "true", "start_index": 0, "no_of_records": 1},
+        },
+    })
+    _patch_client(monkeypatch, clinical_support, fake)
+
+    result = _payload(await clinical_support.managePatientLabs(
+        action="list", patient_id="1", from_date="2026-01-01",
+    ))
+
+    assert "No lab results found" not in result["guidance"]
+    assert "match the provided filters" in result["guidance"]
+    assert "start_index=1" in result["guidance"]
+    assert "page=" not in result["guidance"]
