@@ -433,7 +433,6 @@ async def manageEncounter(
                     except Exception as e:
                         logger.error(f"Error fetching vitals: {e}")
                         encounter_details["vitals"] = []
-                        encounter_details["vitals_unavailable"] = True
 
                     # Get diagnoses for this encounter
                     try:
@@ -446,7 +445,6 @@ async def manageEncounter(
                     except Exception as e:
                         logger.error(f"Error fetching diagnoses: {e}")
                         encounter_details["diagnoses"] = []
-                        encounter_details["diagnoses_unavailable"] = True
 
                     # Get medications for this encounter
                     try:
