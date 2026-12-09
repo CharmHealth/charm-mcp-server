@@ -716,9 +716,17 @@ def _page_aware_empty_message(data: Dict[str, Any], item_name: str, none_message
     size before filtering) and `page_context.page` (the page the EHR actually
     served) distinguish a genuinely empty chart from an empty page/filter
     result without needing a new field on the response.
+
+    `page_context.page` arrives as a STRING on the medications endpoint
+    (PatientsAPIUtil.java:5188 does `pageNo+""`) but an int on the other four
+    — comparing a raw string to `1` raises TypeError (CH-2444 review, Vibhu),
+    which a patient with zero medications on page 1 would hit on every call.
     """
     total_count = data.get("total_count")
-    page_num = (data.get("page_context") or {}).get("page")
+    try:
+        page_num = int((data.get("page_context") or {}).get("page"))
+    except (TypeError, ValueError):
+        page_num = None
     if (total_count not in (None, 0)) or (page_num and page_num > 1):
         return f"No {item_name} on this page."
     return none_message

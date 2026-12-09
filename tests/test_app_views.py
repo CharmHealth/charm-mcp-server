@@ -707,3 +707,36 @@ def test_note_list_shows_neutral_text_when_filtered_to_empty_on_a_nonempty_page(
     )
 
     assert "No notes on this page" in blob
+
+
+# Vibhu's PR #47 review: page_context.page arrives as a STRING on the
+# medications endpoint (PatientsAPIUtil.java:5188 does `pageNo+""`), unlike
+# the other four list endpoints — comparing it to `1` raised TypeError for
+# every patient with zero medications on page 1, which app_result turned into
+# a tool error instead of a rendered empty-state card.
+
+def test_medication_list_handles_string_page_without_raising() -> None:
+    blob = json.dumps(
+        app_result(
+            {"medications": [], "total_count": 0, "list_truncated": False,
+             "page_context": {"page": "1", "per_page": "50", "has_more_page": "false"}},
+            "medication_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No medications on the chart" in blob
+
+
+def test_medication_list_shows_neutral_text_on_a_later_string_page() -> None:
+    blob = json.dumps(
+        app_result(
+            {"medications": [], "total_count": 0, "list_truncated": False,
+             "page_context": {"page": "2", "per_page": "50", "has_more_page": "false"}},
+            "medication_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No medications on the chart" not in blob
+    assert "No medications on this page" in blob

@@ -1215,7 +1215,7 @@ async def managePatientAllergies(
                     _limit_dropped = filtered["filtered_count"] > allergy_count
 
                     if allergy_count > 0:
-                        guidance = f"Showing {allergy_count} allergies on this page"
+                        guidance = f"Showing {allergy_count} {'allergy' if allergy_count == 1 else 'allergies'} on this page"
                         if severe_allergies:
                             guidance += f", including {len(severe_allergies)} severe/life-threatening allergies"
                         if truncated:
@@ -1224,7 +1224,10 @@ async def managePatientAllergies(
                                 limit_dropped=_limit_dropped, page=page,
                             )
                             guidance += " Do not rule out an allergy from this page alone."
-                        guidance += ". CRITICAL: Review all allergies before prescribing with manageMedications() or managePatientDrugs()."
+                        # rstrip, not a bare append — the truncated branch above already
+                        # ends in "." (Vibhu's review: this was producing ".." when
+                        # truncated: "...alone.. CRITICAL: ...").
+                        guidance = guidance.rstrip(".") + ". CRITICAL: Review all allergies before prescribing with manageMedications() or managePatientDrugs()."
                     else:
                         # An empty result here does NOT always mean "patient has no
                         # allergies" — page > 1 past the last page, or severity_filter/

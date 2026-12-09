@@ -903,6 +903,8 @@ async def managePatientLabs(
                         params["is_ascending"] = is_ascending
                     
                     response = await client.get("/labs/results", params=params)
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("this patient's lab results", reason)
 
                     results = response.get("lab_results") or []
                     total_count = len(results)
@@ -944,6 +946,16 @@ async def managePatientLabs(
                     )
                     _api_has_more = page_has_more(response)
                     _limit_dropped = filtered_count > result_count
+                    # The response's own page_context (what the EHR actually served),
+                    # not the result_count after filtering/limit — Vibhu's review:
+                    # computing the next start_index from result_count re-reads rows
+                    # a limit or date filter already cut from this page.
+                    _page_context = response.get("page_context") or {}
+
+                    def _next_start_index() -> int:
+                        return int(_page_context.get("start_index", start_index or 0)) + int(
+                            _page_context.get("no_of_records", no_of_records or total_count or 1)
+                        )
 
                     if result_count > 0:
                         if patient_id:
@@ -961,14 +973,27 @@ async def managePatientLabs(
                                 limit_dropped=_limit_dropped, page=None,
                             )
                             if _api_has_more:
-                                next_start = (start_index or 0) + (no_of_records or result_count or 1)
-                                guidance += f" Pass start_index={next_start} to read the rest."
+                                guidance += f" Pass start_index={_next_start_index()} to read the rest."
+                        response["guidance"] = guidance
+                    elif total_count == 0:
+                        # Genuinely no raw rows on this page — build_empty_page_guidance's
+                        # "page" wording doesn't apply (this action pages via start_index/
+                        # no_of_records, not page), so this case needs no page-aware branch.
+                        response["guidance"] = "No lab results found matching the criteria. Check your filter parameters or patient_id."
+                    elif filtered_count == 0:
+                        # from_date/to_date emptied an otherwise non-empty page — paging
+                        # forward (not build_empty_page_guidance's "try page=N+1") is the
+                        # right next step, same as the truncated branch above (Vibhu's
+                        # review: labs ignores `page`, so that wording misleads here too).
+                        guidance = "No lab results on this page match the provided filters."
+                        if _api_has_more:
+                            guidance += f" More results exist — try start_index={_next_start_index()} in case they match there."
                         response["guidance"] = guidance
                     else:
-                        response["guidance"] = build_empty_page_guidance(
-                            "lab results", total_count=total_count, filtered_count=filtered_count,
-                            page=None, api_has_more=_api_has_more, limit=limit,
-                            none_documented_msg="No lab results found matching the criteria. Check your filter parameters or patient_id.",
+                        # filtered_count > 0 but limit cut every remaining row.
+                        response["guidance"] = (
+                            f"{filtered_count} lab results on this page match the provided filters, but limit={limit} hid"
+                            " all of them. Raise or remove limit to see them."
                         )
 
                     return app_result(strip_empty_values(response), "lab_list")
