@@ -179,7 +179,8 @@ async def test_soap_fetch_failure_does_not_break_review(monkeypatch) -> None:
 
 class _UpdateFakeClient:
     def __init__(self, templates=None, soap_error=None, attach_responses=None,
-                 save_response=None, chart_type=None, encounters_pages=None):
+                 save_response=None, chart_type=None, encounters_pages=None,
+                 is_approved="false"):
         self._templates = templates
         self._soap_error = soap_error
         self._attach = attach_responses or {}
@@ -188,6 +189,7 @@ class _UpdateFakeClient:
         # how chart_type comes back unknown and the update action defaults to
         # SOAP — the pre-existing behavior every other test here relies on.
         self._chart_type = chart_type
+        self._is_approved = is_approved
         # 1-indexed list of page responses, for tests simulating a target
         # encounter that isn't on the first page of GET /encounters.
         self._encounters_pages = encounters_pages
@@ -216,7 +218,10 @@ class _UpdateFakeClient:
                     return self._encounters_pages[idx]
                 return {"encounters": []}
             if self._chart_type is not None:
-                return {"encounters": [{"encounter_id": "e1", "chart_type": self._chart_type}]}
+                return {"encounters": [{
+                    "encounter_id": "e1", "chart_type": self._chart_type,
+                    "is_approved": self._is_approved,
+                }]}
         return {}
 
     async def post(self, endpoint, data=None, params=None):
@@ -576,6 +581,127 @@ async def test_unconfirmed_chart_type_still_allows_legacy_fields(monkeypatch) ->
 
     assert fake.attach_calls() == [{"template_id": "tB", "position": "1"}]
     assert fake.save_calls() == [{"chief_complaints": "cough"}]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_chart_type_points_to_list_instead_of_a_bare_retry(monkeypatch) -> None:
+    """A bare "retry" is bad advice here: the lookup already paged through
+    every page without finding encounter_id, so the usual cause is that it
+    doesn't belong to patient_id, and an identical retry gets the same
+    answer. Point the caller at action='list' instead."""
+    fake = _UpdateFakeClient()  # "/encounters" returns {}: no match, ever
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, physical_examination="clear")
+
+    body = json.loads(str(exc_info.value))
+    assert "action='list'" in body["guidance"]
+
+
+# ── manageEncounter(action="update") on a signed encounter ──────────────
+#
+# Both EHR save endpoints reject every field in this list once the encounter
+# is signed (ChartsAPIHandler.saveSOAPNotes, ChartsBeanImpl.
+# addOrUpdateEncounterNotes), and attaching templates to an encounter whose
+# note save is then rejected just leaves orphaned templates. is_approved
+# comes from the same list row the chart_type lookup already reads, so the
+# check costs no extra call.
+
+
+@pytest.mark.asyncio
+async def test_signed_encounter_rejects_the_update_before_attaching_anything(monkeypatch) -> None:
+    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP", is_approved="true")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, template_ids="tB", physical_examination="clear")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "signed" in body["error"]
+    assert "action='unlock'" in body["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_signed_encounter_blocks_a_non_soap_note_update_too(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief", is_approved="true")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "signed" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_unsigned_encounter_is_not_blocked(monkeypatch) -> None:
+    """is_approved="false" (the default) must not trip the new check."""
+    fake = _UpdateFakeClient(chart_type="SOAP", is_approved="false")
+
+    result = await _update(monkeypatch, fake, physical_examination="clear")
+
+    assert result["updated"] is True
+
+
+# ── manageEncounter(action="update") save-failure detail ────────────────
+
+
+@pytest.mark.asyncio
+async def test_save_failure_passes_through_the_ehr_error_detail(monkeypatch) -> None:
+    """client.post returns {"error": ...} rather than raising, and that
+    detail (e.g. why a save was actually rejected) is more useful than the
+    tool's generic guidance alone — pass it through instead of masking it."""
+    fake = _UpdateFakeClient(
+        templates=[AUTO], chart_type="SOAP",
+        save_response={"code": "1", "error": "HTTP 400: Note can not be edited for signed encounter"},
+    )
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, physical_examination="clear")
+
+    body = json.loads(str(exc_info.value))
+    assert "HTTP 400: Note can not be edited for signed encounter" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_save_failure_without_a_detail_keeps_the_generic_message(monkeypatch) -> None:
+    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP", save_response={"code": "1"})
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, physical_examination="clear")
+
+    body = json.loads(str(exc_info.value))
+    assert body["error"] == "Failed to update encounter"
+
+
+# ── manageEncounter(action="update") no-wipe behavior, pinned per-field ──
+#
+# The existing translation tests above send every field and compare exact
+# dicts, so a change that accidentally sent every key regardless of which
+# were actually passed would only be caught by accident. These pin the
+# behavior the save endpoints are relied on for (CH-2461): a partial update
+# sends only the field(s) given, leaving the rest of the encounter's note
+# untouched server-side.
+
+
+@pytest.mark.asyncio
+async def test_single_soap_field_sends_only_that_key(monkeypatch) -> None:
+    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP")
+
+    result = await _update(monkeypatch, fake, assessment_notes="stable")
+
+    assert fake.save_calls() == [{"assessment_notes": "stable"}]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_single_non_soap_field_sends_only_that_key(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief")
+
+    result = await _update(monkeypatch, fake, symptoms="fatigue")
+
+    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue"}]
     assert result["updated"] is True
 
 

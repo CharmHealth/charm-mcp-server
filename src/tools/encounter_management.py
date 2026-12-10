@@ -308,11 +308,14 @@ async def manageEncounter(
     - entry_id values must come from getPracticeInfo(info_type='template_details') — hallucinated IDs are dropped client-side
 
     For writing encounter-note sections with action="update":
-    - The encounter's chart_type is auto-detected; if it can't be determined, it defaults to SOAP
+    - The encounter's chart_type is auto-detected; template_ids/entries/chief_complaint default to SOAP if it can't be determined (matches this tool's pre-existing behavior), but any note-section field returns an error instead of guessing
     - Shared fields (any chart type): physical_examination, assessment_notes, treatment_notes, history_of_present_illness, past_medical_history, diets, life_style, instructions
     - SOAP-chart only: template_ids, entries, family_history, social_history
     - Non-SOAP-chart only (Comprehensive/Brief/Quick): family_and_social_history, symptoms, self_notes, follow_up_appointment, review_of_systems, condition_related_to, psychotherapy_notes
     - Passing a field meant for the other chart type returns an error and saves nothing
+    - An empty string for any note-section field is dropped, not sent — it cannot be used to clear a section that already has content
+    - psychotherapy_notes replaces the entire stored note; it does not append to existing text
+    - A signed encounter rejects every field in this list; unlock it first with action="unlock"
 
     Recommended workflow:
     1. Create encounter: manageEncounter(patient_id, appointment_id, action="create") — or without appointment: manageEncounter(patient_id, provider_id, facility_id, encounter_date, action="create")
@@ -836,6 +839,7 @@ async def manageEncounter(
                     # rather than treating "not on this page" as "confirmed SOAP".
                     chart_type = None
                     chart_type_known = False
+                    is_signed = False
                     try:
                         page = 1
                         while page <= 20:  # bounded: a long patient history must not hang this call
@@ -848,6 +852,7 @@ async def manageEncounter(
                                 if enc.get("encounter_id") == encounter_id:
                                     chart_type = enc.get("chart_type")
                                     chart_type_known = True
+                                    is_signed = str(enc.get("is_approved", "")).lower() == "true"
                                     break
                             if chart_type_known:
                                 break
@@ -888,8 +893,25 @@ async def manageEncounter(
                     if not chart_type_known and any(note_field_values.values()):
                         return {
                             "error": "Could not confirm this encounter's chart_type, so these note-section fields can't be routed safely.",
-                            "guidance": "Retry action='update' — free-text note sections need a confirmed SOAP vs non-SOAP chart_type before they can be saved. template_ids, entries and chief_complaint alone don't require this and can still be sent.",
+                            "guidance": "This usually means encounter_id doesn't belong to patient_id, so the lookup never found it on any page — retrying the same call won't help. Use action='list' with this patient_id to find the right encounter_id, then retry. template_ids, entries and chief_complaint alone don't require a confirmed chart_type and can still be sent without it.",
                         }
+
+                    # A signed encounter rejects every one of these fields
+                    # server-side (ChartsAPIHandler.saveSOAPNotes,
+                    # ChartsBeanImpl.addOrUpdateEncounterNotes), and attaching
+                    # templates to an encounter whose note save is then
+                    # rejected just leaves orphaned templates. is_approved
+                    # comes from the same list row the chart_type lookup
+                    # already read, so this costs no extra call.
+                    write_attempted = bool(
+                        template_ids or entries or chief_complaint or any(note_field_values.values())
+                    )
+                    if chart_type_known and is_signed and write_attempted:
+                        return {
+                            "error": f"Encounter {encounter_id} is signed and cannot be modified.",
+                            "guidance": "Unlock it first with action='unlock' (a reason is required), then retry this update. Use action='review' to confirm sign status.",
+                        }
+
                     is_soap_chart = (not chart_type_known) or str(chart_type).upper() == "SOAP"
 
                     # SOAP-only and non-SOAP-only fields are mutually exclusive —
@@ -1055,10 +1077,16 @@ async def manageEncounter(
                     if update_data:
                         update_response = await client.post(save_url, data=update_data)
                         if update_response.get("code") != "0":
+                            # client.post returns {"error": ...} rather than
+                            # raising on a non-"0" response, and that detail
+                            # (e.g. "encounter is signed") is the most useful
+                            # part of the failure — pass it through instead of
+                            # only the generic guidance below.
+                            detail = update_response.get("error") or update_response.get("message")
                             return {
-                                "error": "Failed to update encounter",
+                                "error": f"Failed to update encounter: {detail}" if detail else "Failed to update encounter",
                                 **attach_results,
-                                "guidance": "Saving the note content failed. Check that patient_id and encounter_id are correct and that entries use valid entry_ids from templates on this encounter. Templates listed in templates_attached did attach — don't re-attach them."
+                                "guidance": "Saving the note content failed. Check that patient_id and encounter_id are correct, that the encounter isn't signed, and that entries use valid entry_ids from templates on this encounter. Templates listed in templates_attached did attach — don't re-attach them."
                             }
 
                     guidance_parts = []
