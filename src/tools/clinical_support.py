@@ -863,7 +863,10 @@ async def managePatientLabs(
     Status codes: 0 for pending, 2 for final results
 
     List filters (in addition to API parameters):
-    - status_filter: 0 (pending) or 2 (final)
+    - status_filter: 0 (pending) or 2 (final). Omit entirely to return results of
+      any status — that is the right default for a plain "labs"/"recent labs"
+      question. Only pass one when the user asks for a specific status (e.g.
+      "her signed labs", "any pending results").
     - from_date / to_date: e.g., from_date="2025-01-01", to_date="2025-12-31" (best-effort against common date fields)
     - limit: e.g., limit=50
     - start_index / no_of_records: the EHR paginates lab results server-side. A result
@@ -979,7 +982,22 @@ async def managePatientLabs(
                         # Genuinely no raw rows on this page — build_empty_page_guidance's
                         # "page" wording doesn't apply (this action pages via start_index/
                         # no_of_records, not page), so this case needs no page-aware branch.
-                        response["guidance"] = "No lab results found matching the criteria. Check your filter parameters or patient_id."
+                        if effective_status is not None:
+                            # A caller-supplied status (0 pending / 2 final) producing zero
+                            # rows is easy to misread as "this patient has no lab results" —
+                            # it only means none match THAT status; the other status may
+                            # still have rows. Name it, so the agent retries instead of
+                            # reporting a false negative (confirmed live: a patient whose
+                            # only labs are unsigned returns this for status_filter=2).
+                            other_status = 0 if effective_status == 2 else 2
+                            response["guidance"] = (
+                                f"No lab results with status={effective_status} found for this patient. "
+                                "This does not mean the patient has no lab results — it means none match "
+                                f"that status. Retry with status_filter={other_status}, or omit status_filter "
+                                "entirely to see results of any status, before concluding there are none."
+                            )
+                        else:
+                            response["guidance"] = "No lab results found matching the criteria. Check your filter parameters or patient_id."
                     elif filtered_count == 0:
                         # from_date/to_date emptied an otherwise non-empty page — paging
                         # forward (not build_empty_page_guidance's "try page=N+1") is the
