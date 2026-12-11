@@ -129,10 +129,16 @@ def build_truncation_warning(
     by the caller's own `limit`). Telling a caller already on page 5 to "pass
     page=2" re-reads a page it has seen — hence `(page or 1) + 1`, not a
     hardcoded "2" (CH-2444 review).
+
+    Deliberately says "the complete {item_name} list", not "the patient's
+    complete {item_name} list" — this is shared by patient-scoped callers
+    (medications, labs) and provider/practice-scoped ones (appointments,
+    tasks, the secure inbox), and "the patient's" is simply wrong for the
+    second group (review finding on PR #51, Vibhu).
     """
     sep = "" if guidance.rstrip().endswith((".", "!", "?")) else "."
     guidance = (
-        f"{guidance.rstrip()}{sep} WARNING: this is NOT the patient's complete {item_name} list — "
+        f"{guidance.rstrip()}{sep} WARNING: this is NOT the complete {item_name} list — "
         f"more {item_name} exist than are shown here."
     )
     if api_has_more:
@@ -165,9 +171,13 @@ def build_empty_page_guidance(
       3. Filters or `limit` emptied an otherwise non-empty page — distinguish
          the two: paging helps for filters (try the next page), but not for
          a limit cutting every row from a page that did match.
+
+    Says "the {item_name} list", not "the patient's {item_name} list" — same
+    reason as build_truncation_warning above: shared by provider/practice-
+    scoped callers this wording doesn't fit (review finding on PR #51, Vibhu).
     """
     if total_count == 0 and page and page > 1:
-        return f"No {item_name} on page {page} — you've reached the end of this patient's {item_name} list."
+        return f"No {item_name} on page {page} — you've reached the end of the {item_name} list."
     if total_count == 0:
         return none_documented_msg
     if filtered_count == 0:

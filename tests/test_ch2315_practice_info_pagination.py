@@ -1,0 +1,250 @@
+"""Tests for CH-2315: getPracticeInfo's "providers" and "overview" info_types.
+
+Scope correction from the ticket itself (Jira comment 17777): the ticket's
+cited "already does this right" reference (core_tools.py:465) is actually
+inside case "providers_by_privilege" — a separate case. The plain "providers"
+and "overview" cases called the same /members endpoint with no per_page and
+never read page_context at all, despite the ticket reading as if
+getPracticeInfo were already done.
+
+/members is on the generic ReportSelectQuery engine (same as
+providers_by_privilege, already confirmed working) — per_page raised to 100
+to match that case, since both feed scheduling/documentation/authorization
+decisions, not a cosmetic count.
+
+Fixture copied rather than imported from tests.test_entity_name_fields — per
+the CH-2081 PR review, importing fixtures across test files resolves under
+`python -m pytest` (adds cwd to sys.path) but raises ModuleNotFoundError
+under plain `uv run pytest` (no tests/__init__.py). Always verify with
+`uv run pytest`.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastmcp.exceptions import ToolError
+
+from tools import core_tools
+
+
+class _FakeAPIClient:
+    def __init__(self, get_responses=None):
+        self._get = get_responses or {}
+        self.get_calls: list[tuple[str, dict | None]] = []
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc_info):
+        return False
+
+    async def get(self, endpoint, params=None):
+        self.get_calls.append((endpoint, params))
+        return self._get.get(endpoint, {})
+
+
+def _patch_client(monkeypatch, fake_client) -> None:
+    monkeypatch.setattr(core_tools, "CharmHealthAPIClient", lambda **kwargs: fake_client)
+
+
+def _members(n: int) -> list[dict]:
+    return [{"member_id": str(i), "full_name": f"Provider {i}"} for i in range(n)]
+
+
+def _payload(tool_result) -> dict:
+    """"providers" is wrapped via app_result (in _PRACTICE_INFO_VIEWS); "overview"
+    isn't (no widget_type mapped for it) and comes back as a plain dict."""
+    if isinstance(tool_result, dict):
+        return tool_result
+    return json.loads("\n".join(b.text for b in tool_result.content if hasattr(b, "text")))
+
+
+# ---------------------------------------------------------------------------
+# info_type="providers"
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_providers_per_page_is_now_sent_matching_providers_by_privilege(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/members": {"members": _members(1), "page_context": {"has_more_page": False}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    await core_tools.getPracticeInfo(info_type="providers")
+
+    endpoint, params = fake.get_calls[0]
+    assert endpoint == "/members"
+    assert params["per_page"] == 100
+    assert params["privilege"] == "sign_encounter"
+
+
+@pytest.mark.asyncio
+async def test_providers_truncated_sets_the_flag_and_warns(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/members": {"members": _members(100), "page_context": {"has_more_page": True}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="providers"))
+
+    assert result["list_truncated"] is True
+    assert "WARNING" in result["guidance"]
+    assert "more providers exist" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_providers_single_page_is_not_flagged(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/members": {"members": _members(3), "page_context": {"has_more_page": False}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="providers"))
+
+    assert result["list_truncated"] is False
+    assert "WARNING" not in result["guidance"]
+    assert result["provider_count"] == 3
+
+
+@pytest.mark.asyncio
+async def test_providers_has_more_page_literal_string_false_is_not_truthy(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/members": {"members": _members(1), "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="providers"))
+
+    assert result["list_truncated"] is False
+
+
+# ---------------------------------------------------------------------------
+# info_type="overview"
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_overview_providers_per_page_is_now_sent(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(1), "page_context": {"has_more_page": False}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": []},
+    })
+    _patch_client(monkeypatch, fake)
+
+    await core_tools.getPracticeInfo(info_type="overview")
+
+    members_calls = [c for c in fake.get_calls if c[0] == "/members"]
+    assert len(members_calls) == 1
+    assert members_calls[0][1]["per_page"] == 100
+
+
+@pytest.mark.asyncio
+async def test_overview_providers_truncated_warns_scoped_to_providers_section(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": [{"facility_id": "f1"}]},
+        "/members": {"members": _members(100), "page_context": {"has_more_page": True}},
+        "/vitals/metrics": {"vitals": [{"vital_name": "Weight"}]},
+        "/templates": {"templates": [{"template_id": "t1"}]},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert result["list_truncated"] is True
+    assert "providers section" in result["guidance"]
+    # Must not imply facilities/vitals/templates are also truncated.
+    assert "facilities" not in result["guidance"].split("providers section")[1].split(".")[0]
+
+
+@pytest.mark.asyncio
+async def test_overview_single_page_providers_is_not_flagged(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(2), "page_context": {"has_more_page": False}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": []},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert result["list_truncated"] is False
+    assert "WARNING" not in result["guidance"]
+    assert result["provider_count"] == 2
+
+
+# ---------------------------------------------------------------------------
+# Claude's review on PR #51
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_providers_failed_read_surfaces_the_error_not_zero_providers(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={"/members": {"error": "HTTP 503: Service Unavailable"}})
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await core_tools.getPracticeInfo(info_type="providers")
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+    assert "list_truncated" not in payload
+
+
+@pytest.mark.asyncio
+async def test_overview_providers_failed_read_surfaces_the_error(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"error": "HTTP 503: Service Unavailable"},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": []},
+    })
+    _patch_client(monkeypatch, fake)
+
+    with pytest.raises(ToolError) as exc_info:
+        await core_tools.getPracticeInfo(info_type="overview")
+
+    payload = json.loads(str(exc_info.value))
+    assert "503" in payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_overview_templates_truncation_is_also_reflected_and_named(monkeypatch) -> None:
+    """Claude's review on PR #51: the overview's top-level list_truncated only
+    reflected the providers fetch — templates also sends per_page=100 and never
+    read page_context, so a practice with >100 templates and <=100 providers
+    was told "Practice overview complete." with no warning at all."""
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(2), "page_context": {"has_more_page": False}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": [{"template_id": "t1"}], "page_context": {"has_more_page": True}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert result["list_truncated"] is True
+    assert "templates section" in result["guidance"]
+    assert "providers section" not in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_overview_truncated_does_not_open_by_calling_itself_complete(monkeypatch) -> None:
+    """PR #51 review (Vibhu): the opening sentence said "Practice overview
+    complete." even when a WARNING immediately followed it — self-contradictory
+    for a reader who stops at the first sentence."""
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(2), "page_context": {"has_more_page": True}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": [], "page_context": {"has_more_page": False}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert not result["guidance"].startswith("Practice overview complete")
+    assert "providers section" in result["guidance"]

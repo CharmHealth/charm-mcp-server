@@ -4,7 +4,16 @@ from common.app_views import app_result
 from typing import Optional, List, Dict, Any, Literal, TypedDict
 from datetime import date
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values
+from common.utils import (
+    build_empty_page_guidance,
+    build_params_from_locals,
+    build_truncation_warning,
+    failed_read_result,
+    page_has_more,
+    read_failure,
+    set_list_truncated,
+    strip_empty_values,
+)
 import logging
 from telemetry import telemetry, with_tool_metrics
 
@@ -211,7 +220,7 @@ async def manageEncounter(
     
     <instructions>
     Actions:
-    - "list": List encounters (patient_id optional — omit it to list across the practice, e.g. filter_by="Status.Unsigned" for every unsigned note; optionally filter by start_date, end_date, per_page, page)
+    - "list": List encounters (patient_id optional — omit it to list across the practice, e.g. filter_by="Status.Unsigned" for every unsigned note; optionally filter by start_date, end_date, per_page, page). The EHR paginates this server-side — an encounter list result carries list_truncated; when true, more encounters exist than are shown here and the counts describe this page, not the full query. Pass page=2, page=3, ... to read the rest.
     - "create": Create new encounter and document clinical findings (default)
     - "review": Display complete encounter details for review before signing
     - "sign": Electronically sign encounter after review and confirmation
@@ -297,16 +306,39 @@ async def manageEncounter(
                         params["page"] = page
 
                     response = await client.get("/encounters", params=params)
+                    # client.get() returns {"error": ...} rather than raising on a failed
+                    # request — `.get("encounters", [])` below would otherwise read that
+                    # as "zero encounters", and set_list_truncated() would then write
+                    # list_truncated=False on a response with no page_context, which
+                    # build_empty_page_guidance reads as "end of list" (review finding
+                    # on PR #51). Fail loudly instead, before either runs.
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("encounters", reason)
                     encounters = response.get("encounters") or []
                     response["total_count"] = len(encounters)
+                    # Computed unconditionally so list_truncated is always present,
+                    # even on an empty page (CH-2444 review).
+                    truncated = set_list_truncated(response, response, returned=len(encounters))
+                    _api_has_more = page_has_more(response)
+
                     if encounters:
                         scope = "for this patient" if patient_id else "across the practice"
-                        response["guidance"] = (
-                            f"Found {len(encounters)} encounters {scope}."
+                        guidance = (
+                            f"Showing {len(encounters)} encounters on this page {scope}."
                             " Use action='review' with an encounter_id to see full details."
                         )
+                        if truncated:
+                            guidance = build_truncation_warning(
+                                guidance, "encounters", api_has_more=_api_has_more,
+                                limit_dropped=False, page=page,
+                            )
+                        response["guidance"] = guidance
                     else:
-                        response["guidance"] = "No encounters found matching the filters."
+                        response["guidance"] = build_empty_page_guidance(
+                            "encounters", total_count=0, filtered_count=0, page=page,
+                            api_has_more=_api_has_more, limit=None,
+                            none_documented_msg="No encounters found matching the filters.",
+                        )
                     return app_result(strip_empty_values(response), "encounter_list")
 
                 case "review":

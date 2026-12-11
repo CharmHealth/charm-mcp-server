@@ -219,6 +219,12 @@ def appointment_list_view(data: Dict[str, Any]):
 
     A single-day list stays one plain table: its date is unambiguous from the
     request, and a heading over one group is chrome without information.
+
+    `list_truncated` gets its own banner here, not just in the JSON guidance —
+    same reasoning as medication_list_view (CH-2443) / the CH-2444 clinical
+    views: an MCP Apps client may render this view instead of reading `content`,
+    and a flag that only lives in the JSON is invisible to a caller who only
+    looks at the rendered schedule (CH-2315).
     """
     appointments: List[Dict[str, Any]] = [
         a for a in (data.get("appointments") or []) if isinstance(a, dict)
@@ -232,35 +238,52 @@ def appointment_list_view(data: Dict[str, Any]):
         by_day.setdefault(_appt_day(appt), []).append(appt)
 
     if not by_day:
-        return _appt_table([], searchable=False)
+        view = _appt_table([], searchable=False)
+    else:
+        # Undated last: an appointment whose date could not be read is still shown,
+        # under a heading that says so, rather than silently dropped or filed under
+        # a day it may not belong to.
+        days = sorted(k for k in by_day if k) + ([""] if "" in by_day else [])
 
-    # Undated last: an appointment whose date could not be read is still shown,
-    # under a heading that says so, rather than silently dropped or filed under
-    # a day it may not belong to.
-    days = sorted(k for k in by_day if k) + ([""] if "" in by_day else [])
+        if len(days) == 1:
+            appts = sorted(by_day[days[0]], key=_appt_sort_key)
+            view = _appt_table([_appt_row(a) for a in appts], searchable=True)
+        else:
+            sections: List[Any] = []
+            for day in days:
+                appts = sorted(by_day[day], key=_appt_sort_key)
+                count = len(appts)
+                sections.append(
+                    Card(
+                        children=[
+                            CardHeader(children=[
+                                CardTitle(content=_day_heading(day)),
+                                Muted(content=f"{count} appointment{'' if count == 1 else 's'}"),
+                            ]),
+                            CardContent(children=[
+                                _appt_table([_appt_row(a) for a in appts], searchable=False),
+                            ]),
+                        ]
+                    )
+                )
+            view = Column(gap=3, children=sections)
 
-    if len(days) == 1:
-        appts = sorted(by_day[days[0]], key=_appt_sort_key)
-        return _appt_table([_appt_row(a) for a in appts], searchable=True)
-
-    sections: List[Any] = []
-    for day in days:
-        appts = sorted(by_day[day], key=_appt_sort_key)
-        count = len(appts)
-        sections.append(
-            Card(
-                children=[
-                    CardHeader(children=[
-                        CardTitle(content=_day_heading(day)),
-                        Muted(content=f"{count} appointment{'' if count == 1 else 's'}"),
-                    ]),
-                    CardContent(children=[
-                        _appt_table([_appt_row(a) for a in appts], searchable=False),
-                    ]),
-                ]
-            )
+    if data.get("list_truncated"):
+        banner = Alert(
+            variant="warning",
+            icon="circle-alert",
+            children=[
+                AlertTitle(content="More appointments exist"),
+                AlertDescription(
+                    content="This is not the complete schedule for the date range — some"
+                            " appointments are not shown. See this tool's guidance for how to"
+                            " see the rest."
+                ),
+            ],
         )
-    return Column(gap=3, children=sections)
+        children = view.children if isinstance(view, Column) else [view]
+        return Column(gap=2, children=[banner, *children])
+    return view
 
 
 # Name candidates per entity, in priority order. Shared by the summary card and
@@ -1013,8 +1036,22 @@ def lab_list_view(data: Dict[str, Any]) -> Column:
             # it when present, and /labs/results always carries one.
             ident=_first(lab, "group_id", "lab_order_id", default=""),
         )
-    return _records_view(_items(data, "lab_results", "lab_orders"), build,
-                         "No lab results available.")
+    view = _records_view(_items(data, "lab_results", "lab_orders"), build,
+                         _page_aware_empty_message(data, "lab results", "No lab results available."))
+    if data.get("list_truncated"):
+        banner = Alert(
+            variant="warning",
+            icon="circle-alert",
+            children=[
+                AlertTitle(content="More lab results exist"),
+                AlertDescription(
+                    content="This is not the complete lab result list — some results "
+                            "are not shown. See this tool's guidance for how to see the rest."
+                ),
+            ],
+        )
+        return Column(gap=2, children=[banner, *view.children])
+    return view
 
 
 def task_list_view(data: Dict[str, Any]) -> Column:
@@ -1034,7 +1071,22 @@ def task_list_view(data: Dict[str, Any]) -> Column:
                     "due", "priority", "owner", "patient"),
             ident=_first(t, "task_id", "record_id", "id", default=""),
         )
-    return _records_view(_items(data, "tasks"), build, "No tasks.")
+    view = _records_view(_items(data, "tasks"), build,
+                         _page_aware_empty_message(data, "tasks", "No tasks."))
+    if data.get("list_truncated"):
+        banner = Alert(
+            variant="warning",
+            icon="circle-alert",
+            children=[
+                AlertTitle(content="More tasks exist"),
+                AlertDescription(
+                    content="This is not the complete task list — some tasks are not "
+                            "shown. See this tool's guidance for how to see the rest."
+                ),
+            ],
+        )
+        return Column(gap=2, children=[banner, *view.children])
+    return view
 
 
 def recall_list_view(data: Dict[str, Any]) -> Column:
@@ -1109,6 +1161,9 @@ def note_list_view(data: Dict[str, Any]) -> Column:
 
 
 def encounter_list_view(data: Dict[str, Any]) -> Column:
+    """`list_truncated` gets its own banner here, not just in the JSON
+    guidance — same reasoning as medication_list_view (CH-2443) / the
+    CH-2444 clinical views / appointment_list_view (CH-2315)."""
     def build(e: Dict[str, Any]) -> List[Any]:
         approved = str(e.get("is_approved", "")).lower()
         status = "Signed" if approved in ("true", "1", "yes") else (
@@ -1129,8 +1184,22 @@ def encounter_list_view(data: Dict[str, Any]) -> Column:
                     "patient", "date", "provider", "facility"),
             ident=_first(e, "encounter_id", "record_id", "id", default=""),
         )
-    return _records_view(_items(data, "recent_encounters", "encounters"), build,
-                         "No encounters on file.")
+    view = _records_view(_items(data, "recent_encounters", "encounters"), build,
+                         _page_aware_empty_message(data, "encounters", "No encounters on file."))
+    if data.get("list_truncated"):
+        banner = Alert(
+            variant="warning",
+            icon="circle-alert",
+            children=[
+                AlertTitle(content="More encounters exist"),
+                AlertDescription(
+                    content="This is not the complete encounter list — some encounters "
+                            "are not shown. See this tool's guidance for how to see the rest."
+                ),
+            ],
+        )
+        return Column(gap=2, children=[banner, *view.children])
+    return view
 
 
 def patient_list_view(data: Dict[str, Any]) -> DataTable:
@@ -1142,7 +1211,21 @@ def facility_list_view(data: Dict[str, Any]) -> DataTable:
 
 
 def provider_list_view(data: Dict[str, Any]) -> DataTable:
-    return _list_view("provider_list", data)
+    view = _list_view("provider_list", data)
+    if data.get("list_truncated"):
+        banner = Alert(
+            variant="warning",
+            icon="circle-alert",
+            children=[
+                AlertTitle(content="More providers exist"),
+                AlertDescription(
+                    content="This is not the complete provider list — some providers are not "
+                            "shown. See this tool's guidance for how to see the rest."
+                ),
+            ],
+        )
+        return Column(gap=2, children=[banner, view])
+    return view
 
 
 # ── Details ───────────────────────────────────────────────────────────

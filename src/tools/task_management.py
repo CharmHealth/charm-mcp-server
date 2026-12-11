@@ -6,7 +6,16 @@ from datetime import date
 import logging
 
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values
+from common.utils import (
+    build_empty_page_guidance,
+    build_params_from_locals,
+    build_truncation_warning,
+    failed_read_result,
+    page_has_more,
+    read_failure,
+    set_list_truncated,
+    strip_empty_values,
+)
 from common.filtering import filter_items
 from telemetry import with_tool_metrics
 
@@ -76,6 +85,10 @@ async def manageTasks(
       so a value that doesn't exactly match a task's owner_id silently returns zero results rather than
       an error — do not use this to answer "what are my tasks"/"my assigned tasks".
     - limit: max tasks to return (applied after filtering)
+    - page / per_page: the EHR paginates tasks server-side. A task list result carries
+      list_truncated — when it is true more tasks exist than are shown here, and the
+      counts describe this page, not the full query. Pass page=2, page=3, ... to read
+      the rest.
 
     For "what are my tasks" / "tasks assigned to me": use view="MyTasks" or view="AssignedToMe" instead of
     owner_filter. The request is already authenticated as the asking provider, so the server scopes the
@@ -177,6 +190,11 @@ async def manageTasks(
                         params["patient_id"] = patient_id
 
                     response = await client.get("/tasks", params=params)
+                    # Same reasoning as encounter_management.py's list action — a failed
+                    # read must not read as zero tasks / end of list (review finding on
+                    # PR #51).
+                    if (reason := read_failure(response)) is not None:
+                        return failed_read_result("tasks", reason)
                     tasks = response.get("tasks") or []
                     total_count = len(tasks)
 
@@ -233,10 +251,31 @@ async def manageTasks(
                     response["total_count"] = total_count
                     response["filtered_count"] = filtered["filtered_count"]
 
-                    if response.get("tasks") is not None:
-                        response["guidance"] = (
-                            f"Found {total_count} tasks; {filtered['filtered_count']} match the provided filters."
+                    task_count = len(response["tasks"])
+                    # Computed unconditionally so list_truncated is always present,
+                    # even on an empty page (CH-2444 review).
+                    truncated = set_list_truncated(
+                        response, response, returned=task_count, fetched=filtered["filtered_count"],
+                    )
+                    _api_has_more = page_has_more(response)
+                    _limit_dropped = filtered["filtered_count"] > task_count
+
+                    if task_count > 0:
+                        guidance = (
+                            f"Showing {total_count} tasks on this page; {filtered['filtered_count']} match the provided filters."
                             " Use action='add' to create new tasks, action='update' to modify existing tasks, or action='change_status' to update task status."
+                        )
+                        if truncated:
+                            guidance = build_truncation_warning(
+                                guidance, "tasks", api_has_more=_api_has_more,
+                                limit_dropped=_limit_dropped, page=page,
+                            )
+                        response["guidance"] = guidance
+                    else:
+                        guidance = build_empty_page_guidance(
+                            "tasks", total_count=total_count, filtered_count=filtered["filtered_count"],
+                            page=page, api_has_more=_api_has_more, limit=limit,
+                            none_documented_msg="No tasks found matching the provided filters.",
                         )
                         if filtered["filtered_count"] == 0 and total_count > 0 and eff_owner_filter:
                             # Isolate whether the owner filter itself matched nothing, rather than
@@ -246,11 +285,12 @@ async def manageTasks(
                             # would be actively wrong advice for a different-provider lookup.
                             owner_only_count = filter_items(tasks, filters={"owner_id": eff_owner_filter})["filtered_count"]
                             if owner_only_count == 0:
-                                response["guidance"] += (
+                                guidance += (
                                     f" 0 of {total_count} tasks matched owner_id='{eff_owner_filter}' — if you're looking for the"
                                     " asking provider's own tasks, use view='MyTasks' or view='AssignedToMe' instead of owner_filter;"
                                     " it's scoped to them automatically and doesn't require a matching ID."
                                 )
+                        response["guidance"] = guidance
                     return app_result(strip_empty_values(response), "task_list")
 
                 case "change_status":

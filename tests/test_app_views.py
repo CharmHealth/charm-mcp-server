@@ -668,6 +668,163 @@ def test_note_list_shows_a_truncation_banner_when_flagged() -> None:
 
     assert "More notes exist" in blob
 
+
+# Claude's review on PR #51 (CH-2315): getPracticeInfo(info_type='providers') newly
+# sets list_truncated on this PR, but provider_list_view never got the banner
+# treatment the CH-2443/CH-2444 views did — same gap as allergy/supplement/recall/
+# note above, just surfaced a PR later because this view wasn't touched until now.
+
+def test_provider_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"providers": [{"provider_name": "Dr. Smith", "member_id": "p1"}],
+             "list_truncated": True},
+            "provider_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More providers exist" in blob
+
+
+def test_provider_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"providers": [{"provider_name": "Dr. Smith", "member_id": "p1"}],
+             "list_truncated": False},
+            "provider_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More providers exist" not in blob
+
+
+# CH-2315: appointment_list_view didn't get the CH-2443/CH-2444 banner treatment
+# either — same reasoning, a different widget. One check per return shape
+# (single-day table, multi-day sections) since the banner is applied after
+# the shape is decided.
+
+def test_appointment_list_shows_a_truncation_banner_when_flagged_single_day() -> None:
+    blob = json.dumps(
+        app_result(
+            {"appointments": [{"appointment_id": "a1", "appointment_date": "2026-09-10 09:00:00"}],
+             "list_truncated": True},
+            "appointment_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More appointments exist" in blob
+    assert "not the complete schedule" in blob
+
+
+def test_appointment_list_shows_a_truncation_banner_when_flagged_multi_day() -> None:
+    blob = json.dumps(
+        app_result(
+            {"appointments": [
+                {"appointment_id": "a1", "appointment_date": "2026-09-10 09:00:00"},
+                {"appointment_id": "a2", "appointment_date": "2026-09-11 09:00:00"},
+            ], "list_truncated": True},
+            "appointment_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More appointments exist" in blob
+
+
+def test_appointment_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"appointments": [{"appointment_id": "a1", "appointment_date": "2026-09-10 09:00:00"}],
+             "list_truncated": False},
+            "appointment_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More appointments exist" not in blob
+
+
+def test_encounter_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [{"encounter_id": "e1", "patient_name": "Stan R."}],
+             "list_truncated": True},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More encounters exist" in blob
+
+
+def test_encounter_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [{"encounter_id": "e1", "patient_name": "Stan R."}],
+             "list_truncated": False},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More encounters exist" not in blob
+
+
+def test_task_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [{"task_id": "t1", "task": "Call patient"}],
+             "list_truncated": True},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More tasks exist" in blob
+
+
+def test_task_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [{"task_id": "t1", "task": "Call patient"}],
+             "list_truncated": False},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More tasks exist" not in blob
+
+
+def test_lab_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [{"group_id": "g1", "test_name": "TSH"}],
+             "list_truncated": True},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More lab results exist" in blob
+
+
+def test_lab_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [{"group_id": "g1", "test_name": "TSH"}],
+             "list_truncated": False},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More lab results exist" not in blob
+
+
 # Vibhu's PR #47 review: the list widgets showed "No known allergies
 # recorded." (etc.) even when a filter or paging emptied the page, sometimes
 # right under the "More allergies exist" banner — contradictory messaging.
@@ -740,3 +897,89 @@ def test_medication_list_shows_neutral_text_on_a_later_string_page() -> None:
 
     assert "No medications on the chart" not in blob
     assert "No medications on this page" in blob
+
+
+# Claude's review on PR #51 (CH-2315): task_list_view, encounter_list_view and
+# lab_list_view got the CH-2443/CH-2444 banner treatment but kept a hardcoded
+# "No X." empty message — self-contradicting when a filter empties a page that
+# the EHR reports has_more_page=true: "More tasks exist" directly above
+# "No tasks." An MCP Apps client rendering only the view could read that as
+# "no tasks" despite the banner immediately above it. Fixed with the same
+# _page_aware_empty_message() the CH-2444 views above already use.
+
+def test_task_list_shows_page_aware_text_not_contradicting_its_own_banner() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [], "total_count": 5, "list_truncated": True},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More tasks exist" in blob
+    assert "No tasks on this page" in blob
+    # The old hardcoded message read as "none exist at all" — contradicting
+    # the banner directly above it.
+    assert blob.count('"No tasks.') == 0
+
+
+def test_task_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"tasks": [], "total_count": 0, "list_truncated": False},
+            "task_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No tasks." in blob
+
+
+def test_encounter_list_shows_page_aware_text_not_contradicting_its_own_banner() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [], "total_count": 5, "list_truncated": True},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More encounters exist" in blob
+    assert "No encounters on this page" in blob
+
+
+def test_encounter_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"encounters": [], "total_count": 0, "list_truncated": False},
+            "encounter_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No encounters on file." in blob
+
+
+def test_lab_list_shows_page_aware_text_not_contradicting_its_own_banner() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [], "total_count": 5, "list_truncated": True},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More lab results exist" in blob
+    assert "No lab results on this page" in blob
+
+
+def test_lab_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"lab_results": [], "total_count": 0, "list_truncated": False},
+            "lab_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No lab results available." in blob
