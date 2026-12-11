@@ -449,7 +449,13 @@ async def getPracticeInfo(
                     # specifically" when it was actually templates, or both.
                     result["list_truncated"] = providers_truncated or templates_truncated
 
-                    guidance = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
+                    # Never claim "complete" in the same breath as a truncation WARNING
+                    # (review finding on PR #51) — a reader skimming past the opening
+                    # sentence could take "complete" at face value.
+                    if providers_truncated or templates_truncated:
+                        guidance = "Practice overview retrieved, but not complete — see the warnings below. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
+                    else:
+                        guidance = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
                     if providers_truncated:
                         guidance += " WARNING: the providers section above is truncated — more providers exist than are shown. Use info_type='providers' or 'providers_by_privilege' for that list on its own."
                     if templates_truncated:

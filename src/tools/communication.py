@@ -80,10 +80,12 @@ async def manageMessages(
       page=2, page=3, ... to read the rest.
 
     - "get_thread": Get full conversation history with a specific patient (requires patient_id).
-      Filter by thread_channel to see only SMS, WhatsApp, secure, or all channels.
-      list_truncated here reflects the secure-message channel only — SMS and WhatsApp
-      results in this action have known, separate correctness issues (not pagination —
-      see code comments) and aren't included in the signal yet.
+      Filter by thread_channel to see SMS, secure, or all channels. WhatsApp reads
+      are disabled (the only available endpoint cannot be scoped to one patient —
+      see code comments) and return no messages regardless of thread_channel.
+      list_truncated here reflects the secure-message channel only — SMS has a
+      separate correctness issue (not pagination — see code comments) and isn't
+      included in the signal yet.
 
     Before sending clinical content, confirm with the provider. Routine messages
     (appointment reminders, general notifications) can be sent directly.
@@ -371,8 +373,30 @@ async def _get_thread(
     results: Dict[str, Any] = {"messages": [], "patient_id": patient_id}
 
     include_sms = channel in ("sms", "all", None)
-    include_whatsapp = channel in ("whatsapp", "all", None)
     include_secure = channel in ("secure", "all", None)
+
+    # CH-2315 review (Vibhu, PR #51): /messages/whatsapp/fetch_patient_records takes
+    # only `sent`/`page` (APIRequestByGet.xml — no patient_id parameter declared at
+    # all, WhatsAppDBHandler.fetchWhatsappPatientRecords(boolean sent, Integer page)).
+    # It returns a practice-wide list of WhatsApp conversation records, not one
+    # patient's thread — the patient_id below was silently dropped by the route, so
+    # this could label another patient's WhatsApp messages as this patient's. A
+    # possible cross-patient PHI exposure isn't something to leave gated behind a
+    # code comment, so the read is disabled outright rather than flagged.
+    # /messages/whatsapp/fetch_conversation (pracPatId/toNumber) looks like the
+    # correctly-scoped replacement, but needs live verification before swapping in.
+    if channel == "whatsapp":
+        return strip_empty_values({
+            "patient_id": patient_id,
+            "messages": [],
+            "total_count": 0,
+            "guidance": (
+                "WhatsApp thread reading is disabled, not empty: the only available "
+                "endpoint cannot be scoped to one patient and could return another "
+                "patient's messages. This is not \"no WhatsApp messages\" for this "
+                "patient. Use thread_channel='sms' or 'secure' instead."
+            ),
+        })
 
     # CH-2315 found, did not fix (out of scope — not a pagination/disclosure bug,
     # and risky to patch without live verification): /textmessages's real response
@@ -384,10 +408,10 @@ async def _get_thread(
     # JSON bool, set only when present) that would make a fine list_truncated
     # source once the key bug above is fixed — not wired here since the messages
     # list it would describe is itself broken.
-    # Fetched only on page 1, not every page: neither this nor the WhatsApp branch
-    # below is deduped against what the caller already has, so refetching on page
-    # 2+ (once the secure channel's own pagination invites "pass page=2") would
-    # re-append the same records every time (review finding on PR #51).
+    # Fetched only on page 1, not every page: not deduped against what the caller
+    # already has, so refetching on page 2+ (once the secure channel's own
+    # pagination invites "pass page=2") would re-append the same records every
+    # time (review finding on PR #51).
     if include_sms and (page or 1) == 1:
         sms_response = await client.get(
             f"/textmessages",
@@ -395,26 +419,6 @@ async def _get_thread(
         )
         for msg in sms_response.get("messages", []):
             msg["channel"] = "sms"
-            results["messages"].append(msg)
-
-    # CH-2315 found, did not fix (out of scope, needs careful separate
-    # verification — possible cross-patient data exposure, not just a pagination
-    # gap): /messages/whatsapp/fetch_patient_records takes only `sent`/`page`
-    # (APIRequestByGet.xml — no patient_id parameter declared at all,
-    # WhatsAppDBHandler.fetchWhatsappPatientRecords(boolean sent, Integer page)).
-    # It returns a practice-wide list of WhatsApp conversation records, not one
-    # patient's thread — the patient_id sent below is silently dropped by the
-    # route. A separate endpoint, /messages/whatsapp/fetch_conversation, takes
-    # pracPatId/toNumber and looks like the actually-correct one for this use
-    # case, but that needs live verification before swapping it in blind.
-    # Page 1 only — same reason as the SMS branch above.
-    if include_whatsapp and (page or 1) == 1:
-        wa_response = await client.get(
-            "/messages/whatsapp/fetch_patient_records",
-            params={"patient_id": patient_id},
-        )
-        for msg in wa_response.get("messages", wa_response.get("records", [])):
-            msg["channel"] = "whatsapp"
             results["messages"].append(msg)
 
     # /messages/patient/{id} runs on the generic ReportSelectQuery engine with a
@@ -434,8 +438,8 @@ async def _get_thread(
         )
         # A failed read must not read as "no more secure messages" — the same
         # false-complete trap as the other list sites (review finding on PR #51).
-        # sms/whatsapp above may have partially succeeded, but the secure channel
-        # is the only completeness signal this result has, so a failure here is
+        # sms above may have partially succeeded, but the secure channel is the
+        # only completeness signal this result has, so a failure here is
         # surfaced rather than silently reported as list_truncated=False.
         if (reason := read_failure(secure_response)) is not None:
             return failed_read_result("secure messages", reason)
@@ -447,15 +451,15 @@ async def _get_thread(
     results["total_count"] = len(results["messages"])
 
     # list_truncated only reflects the secure-messages source — the only one of
-    # the three with a real, wired completion signal right now (see the sms/
-    # whatsapp notes above). It is an honest partial signal, not a guarantee
-    # that sms/whatsapp are complete. Set only when the secure channel was
-    # actually fetched (thread_channel in 'secure'/'all'/None) — otherwise
-    # secure_has_more is just its unread initial False, and reporting that as
-    # list_truncated: false would claim completeness for a channel (sms/
-    # whatsapp-only) this code admits it cannot measure (review finding on
-    # PR #51). Omitting the key is the honest answer, same as billing's
-    # no-signal endpoints.
+    # the two remaining sources (sms, secure; whatsapp reads are disabled above)
+    # with a real, wired completion signal right now (see the sms notes above).
+    # It is an honest partial signal, not a guarantee that sms is complete. Set
+    # only when the secure channel was actually fetched (thread_channel in
+    # 'secure'/'all'/None) — otherwise secure_has_more is just its unread
+    # initial False, and reporting that as list_truncated: false would claim
+    # completeness for a channel (sms-only) this code admits it cannot measure
+    # (review finding on PR #51). Omitting the key is the honest answer, same
+    # as billing's no-signal endpoints.
     if include_secure:
         results["list_truncated"] = secure_has_more
 
@@ -467,6 +471,14 @@ async def _get_thread(
                 limit_dropped=False, page=page,
             )
         results["guidance"] = guidance
+    elif include_sms and not include_secure and (page or 1) > 1:
+        # thread_channel="sms" specifically, on page 2+: the SMS branch above only
+        # ever fetches page 1 (review finding on PR #51), so this is not "no SMS
+        # history" — it's "this page was never checked."
+        results["guidance"] = (
+            "No messages on this page — SMS is only fetched on page 1 of get_thread,"
+            " so this does not mean the patient has no SMS history."
+        )
     else:
         results["guidance"] = "No message history found with this patient."
 

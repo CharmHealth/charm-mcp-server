@@ -2,20 +2,23 @@
 action="get_thread"'s secure-message channel.
 
 Covers only the secure-message paths, which have a real, wired completion
-signal. Two other, unrelated bugs were found reading the EHR backend while
-doing this work and are deliberately NOT fixed here (flagged in code comments
+signal. One other, unrelated bug was found reading the EHR backend while
+doing this work and is deliberately NOT fixed here (flagged in a code comment
 in communication.py instead, as a separate finding):
 
 1. /textmessages (SMS, get_thread) wraps its response under "list", not
    "messages" — the SMS branch has always silently returned nothing.
-2. /messages/whatsapp/fetch_patient_records (WhatsApp, get_thread) takes no
-   patient_id at all — it returns a practice-wide conversation list, not one
-   patient's thread. Needs careful separate verification, not a quick fix.
 
-Both are correctness bugs, not pagination/disclosure gaps, and are out of
-CH-2315's scope. This file pins that get_thread's list_truncated is
+A second finding — /messages/whatsapp/fetch_patient_records (WhatsApp,
+get_thread) takes no patient_id at all, so it returns a practice-wide
+conversation list, not one patient's thread — was a possible cross-patient
+PHI exposure, not just a correctness bug, so WhatsApp thread reading was
+disabled outright (PR #51 review, Vibhu) rather than left live with a comment.
+
+The SMS bug above is a correctness bug, not a pagination/disclosure gap, and
+is out of CH-2315's scope. This file pins that get_thread's list_truncated is
 deliberately sourced from the secure channel only, so a future reader doesn't
-assume it covers SMS/WhatsApp too.
+assume it covers SMS too.
 
 Fixture copied rather than imported from another test file — per the
 CH-2081 PR review, importing fixtures across test files resolves under
@@ -205,23 +208,26 @@ async def test_get_thread_sms_key_bug_is_unchanged_not_silently_fixed(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_get_thread_whatsapp_sends_no_patient_id_the_route_accepts(monkeypatch) -> None:
-    """Documents, rather than hides, the pre-existing WhatsApp endpoint-mismatch
-    bug — /messages/whatsapp/fetch_patient_records has no patient_id param at
-    all. Pinned so this surfaces clearly if anyone changes it without noticing
-    the route doesn't support what's being sent."""
+async def test_get_thread_whatsapp_is_disabled_not_fetched(monkeypatch) -> None:
+    """PR #51 review (Vibhu): /messages/whatsapp/fetch_patient_records has no
+    patient_id param at all — it could return another patient's WhatsApp
+    messages labeled as this patient's. A possible cross-patient PHI exposure,
+    so the read is disabled outright rather than left live behind a comment.
+    Pinned so this surfaces clearly if anyone re-enables the call without
+    confirming a correctly-scoped endpoint first."""
     fake = _FakeAPIClient(get_responses={
-        "/messages/whatsapp/fetch_patient_records": {"messages": []},
+        "/messages/whatsapp/fetch_patient_records": {"messages": [{"message_id": "wa1"}]},
     })
     _patch_client(monkeypatch, fake)
 
-    await communication.manageMessages(
+    result = await communication.manageMessages(
         action="get_thread", patient_id="p1", thread_channel="whatsapp",
     )
 
-    endpoint, params = fake.get_calls[0]
-    assert endpoint == "/messages/whatsapp/fetch_patient_records"
-    assert params == {"patient_id": "p1"}  # sent, but the route doesn't declare it
+    assert fake.get_calls == []  # the endpoint is never called
+    assert result["messages"] == []
+    assert result["total_count"] == 0
+    assert "disabled" in result["guidance"].lower()
 
 
 # ---------------------------------------------------------------------------
@@ -256,14 +262,16 @@ async def test_get_thread_secure_failed_read_surfaces_the_error(monkeypatch) -> 
 
 
 @pytest.mark.asyncio
-async def test_get_thread_whatsapp_and_sms_are_not_refetched_on_page_2(monkeypatch) -> None:
+async def test_get_thread_sms_is_not_refetched_on_page_2(monkeypatch) -> None:
     """Claude's review on PR #51: the secure channel now genuinely paginates
-    and tells the caller to "pass page=2", but neither SMS nor WhatsApp is
-    deduped against what the caller already has — fetching them again on
-    page 2+ would re-append the exact same records every time."""
+    and tells the caller to "pass page=2", but SMS is not deduped against what
+    the caller already has — fetching it again on page 2+ would re-append the
+    exact same records every time. (WhatsApp was covered by this same
+    not-refetched check before its read was disabled entirely — see
+    test_get_thread_whatsapp_is_disabled_not_fetched, which no longer depends
+    on page at all.)"""
     fake = _FakeAPIClient(get_responses={
         "/textmessages": {"messages": []},
-        "/messages/whatsapp/fetch_patient_records": {"messages": [{"message_id": "wa1"}]},
         "/messages/patient/p1": {"messages": _messages(1), "page_context": {"has_more_page": "false"}},
     })
     _patch_client(monkeypatch, fake)
@@ -273,24 +281,27 @@ async def test_get_thread_whatsapp_and_sms_are_not_refetched_on_page_2(monkeypat
     )
 
     endpoints_called = [c[0] for c in fake.get_calls]
-    assert "/messages/whatsapp/fetch_patient_records" not in endpoints_called
     assert "/textmessages" not in endpoints_called
     assert "/messages/patient/p1" in endpoints_called
 
 
 @pytest.mark.asyncio
-async def test_get_thread_whatsapp_only_omits_list_truncated_not_false(monkeypatch) -> None:
+async def test_get_thread_sms_only_omits_list_truncated_not_false(monkeypatch) -> None:
     """Claude's review on PR #51: list_truncated was being set to False
     unconditionally even when the secure channel (the only measured source)
     was never fetched — claiming completeness for a channel this code admits
-    it cannot measure. Omitting the key is the honest answer."""
+    it cannot measure. Omitting the key is the honest answer. (Originally
+    pinned via thread_channel="whatsapp"; that channel now short-circuits
+    before reaching this logic at all, so sms exercises the same path instead
+    — see test_get_thread_whatsapp_is_disabled_not_fetched for whatsapp's own,
+    separate behavior.)"""
     fake = _FakeAPIClient(get_responses={
-        "/messages/whatsapp/fetch_patient_records": {"messages": [{"message_id": "wa1"}]},
+        "/textmessages": {"messages": [{"message_id": "sms1"}]},
     })
     _patch_client(monkeypatch, fake)
 
     result = await communication.manageMessages(
-        action="get_thread", patient_id="p1", thread_channel="whatsapp",
+        action="get_thread", patient_id="p1", thread_channel="sms",
     )
 
     assert "list_truncated" not in result

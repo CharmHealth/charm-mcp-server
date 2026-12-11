@@ -229,3 +229,22 @@ async def test_overview_templates_truncation_is_also_reflected_and_named(monkeyp
     assert result["list_truncated"] is True
     assert "templates section" in result["guidance"]
     assert "providers section" not in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_overview_truncated_does_not_open_by_calling_itself_complete(monkeypatch) -> None:
+    """PR #51 review (Vibhu): the opening sentence said "Practice overview
+    complete." even when a WARNING immediately followed it — self-contradictory
+    for a reader who stops at the first sentence."""
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(2), "page_context": {"has_more_page": True}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": [], "page_context": {"has_more_page": False}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert not result["guidance"].startswith("Practice overview complete")
+    assert "providers section" in result["guidance"]
