@@ -562,3 +562,37 @@ def test_clinical_lists_show_the_id_their_mutations_take(widget_type: str, paylo
     blob = json.dumps(app_result(payload, widget_type).structured_content, ensure_ascii=False)
 
     assert f"ID {wire_id}" in blob
+
+
+# ---------------------------------------------------------------------------
+# CH-2443 review finding: list_truncated must reach the rendered view, not
+# just the JSON guidance — an MCP Apps client may read structured_content
+# instead of content (see app_result's docstring), so a flag that lives only
+# in the JSON is invisible to a caller who only looks at the card.
+# ---------------------------------------------------------------------------
+
+def test_medication_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"medications": [{"trade_name": "Zoloft", "patient_medication_id": "m1"}],
+             "list_truncated": True},
+            "medication_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More medications exist" in blob
+    assert "not the patient's complete medication list" in blob
+
+
+def test_medication_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"medications": [{"trade_name": "Zoloft", "patient_medication_id": "m1"}],
+             "list_truncated": False},
+            "medication_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More medications exist" not in blob
