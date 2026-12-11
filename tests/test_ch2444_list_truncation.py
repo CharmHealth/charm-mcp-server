@@ -96,7 +96,7 @@ async def test_case1_allergies_truncated_page_warns_and_page_param_fetches_next(
     result = _payload(await clinical_data.managePatientAllergies(action="list", patient_id="p1"))
 
     assert result["list_truncated"] is True
-    assert "NOT the patient's complete" in result["guidance"]
+    assert "NOT the complete" in result["guidance"]
     assert "documented allergies" not in result["guidance"]  # never states page count as the total
     assert ".." not in result["guidance"]  # Vibhu's review: "...alone.. CRITICAL" double period
 
@@ -167,7 +167,7 @@ async def test_case2_supplements_truncated_page_warns(monkeypatch) -> None:
     ))
 
     assert result["list_truncated"] is True
-    assert "NOT the patient's complete" in result["guidance"]
+    assert "NOT the complete" in result["guidance"]
     assert "total supplements" not in result["guidance"]
 
 
@@ -223,7 +223,7 @@ async def test_case3_notes_truncated_page_warns(monkeypatch) -> None:
     result = _payload(await clinical_support.managePatientNotes(action="list", patient_id="p1"))
 
     assert result["list_truncated"] is True
-    assert "NOT the patient's complete" in result["guidance"]
+    assert "NOT the complete" in result["guidance"]
     assert "Patient has" not in result["guidance"]
 
 
@@ -277,7 +277,7 @@ async def test_case4_recalls_truncated_page_warns(monkeypatch) -> None:
     result = _payload(await clinical_support.managePatientRecalls(action="list", patient_id="p1"))
 
     assert result["list_truncated"] is True
-    assert "NOT the patient's complete" in result["guidance"]
+    assert "NOT the complete" in result["guidance"]
     assert "total recalls" not in result["guidance"]
 
 
