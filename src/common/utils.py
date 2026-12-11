@@ -22,6 +22,23 @@ def build_params_from_locals(locals_dict: Dict, exclude: List[str] = None) -> Di
     return params
 
 
+def page_has_more(api_response: Dict[str, Any]) -> bool:
+    """Coerce api_response["page_context"]["has_more_page"] to a real bool.
+
+    The EHR serializes this as the STRING "true"/"false" on the hand-written
+    medication pagination (PatientsAPIUtil.java:5216 does `hasMorePages+""`),
+    but as a real JSON boolean on the generic ReportSelectQuery engine
+    (allergies/supplements/notes/recalls) — so bool(has_more_page) would read
+    the string "false" as True, and a naive `== "true"` would miss a real
+    `True`. `str(x).strip().lower() == "true"` handles both: Python's
+    str(True).lower() is already "true". This is the one place that coercion
+    lives — set_list_truncated and every list action's guidance call this
+    instead of re-deriving it.
+    """
+    page_context = api_response.get("page_context") or {}
+    return str(page_context.get("has_more_page", "")).strip().lower() == "true"
+
+
 def set_list_truncated(
     result: Dict[str, Any],
     api_response: Dict[str, Any],
@@ -41,11 +58,6 @@ def set_list_truncated(
     has_more_page false and 3 rows silently dropped by the slice. A flag wired
     to the API's pagination alone would have reported that list as complete.
 
-    The EHR serializes has_more_page as the STRING "true"/"false", not a JSON
-    boolean (PatientsAPIUtil.java:5216 does `hasMorePages+""`), so
-    bool(page_context.get("has_more_page")) reads "false" as True. The coercion
-    lives here so no call site has to remember it.
-
     Args:
         result: The dict to set the flag on (usually the mutated API response).
         api_response: The raw API response carrying page_context.
@@ -56,10 +68,8 @@ def set_list_truncated(
     Returns:
         The flag, so callers can branch their guidance text on it.
     """
-    page_context = api_response.get("page_context") or {}
-    has_more = str(page_context.get("has_more_page", "")).strip().lower() == "true"
     dropped = fetched is not None and fetched > returned
-    result["list_truncated"] = bool(has_more or dropped)
+    result["list_truncated"] = bool(page_has_more(api_response) or dropped)
     return result["list_truncated"]
 
 
@@ -101,6 +111,75 @@ def failed_read_result(what: str, reason: str) -> Dict[str, Any]:
         "error": f"Could not read {what}: {reason}",
         "guidance": f"The {what} read failed, so it is not known what is there. {advice}",
     }
+
+
+def build_truncation_warning(
+    guidance: str,
+    item_name: str,
+    *,
+    api_has_more: bool,
+    limit_dropped: bool,
+    page: Optional[int],
+) -> str:
+    """Append a "there's more, and here's what to do about it" warning.
+
+    Two independent causes, two independent fixes: paging forward only helps
+    for api_has_more (the hidden rows are on a later page); it does nothing
+    for limit_dropped (the hidden rows are on the page already fetched, cut
+    by the caller's own `limit`). Telling a caller already on page 5 to "pass
+    page=2" re-reads a page it has seen — hence `(page or 1) + 1`, not a
+    hardcoded "2" (CH-2444 review).
+    """
+    sep = "" if guidance.rstrip().endswith((".", "!", "?")) else "."
+    guidance = (
+        f"{guidance.rstrip()}{sep} WARNING: this is NOT the patient's complete {item_name} list — "
+        f"more {item_name} exist than are shown here."
+    )
+    if api_has_more:
+        guidance += f" Pass page={(page or 1) + 1} to read the rest."
+    if limit_dropped:
+        guidance += (
+            f" Some {item_name} were also hidden by the limit filter — raise or remove limit to see"
+            " them; paging will not surface rows cut by limit."
+        )
+    return guidance
+
+
+def build_empty_page_guidance(
+    item_name: str,
+    *,
+    total_count: int,
+    filtered_count: int,
+    page: Optional[int],
+    api_has_more: bool,
+    limit: Optional[int],
+    none_documented_msg: str,
+) -> str:
+    """Word an empty list result so it never reads as "patient has none" when
+    that's not actually what happened (CH-2444 review). Three distinct
+    causes, each needing different wording:
+      1. `page` is past the last page the EHR has — end of list, not "none".
+      2. The raw page itself is genuinely empty (only possible on page 1,
+         since a prior page already proved records exist) — the one case
+         where `none_documented_msg` is actually true.
+      3. Filters or `limit` emptied an otherwise non-empty page — distinguish
+         the two: paging helps for filters (try the next page), but not for
+         a limit cutting every row from a page that did match.
+    """
+    if total_count == 0 and page and page > 1:
+        return f"No {item_name} on page {page} — you've reached the end of this patient's {item_name} list."
+    if total_count == 0:
+        return none_documented_msg
+    if filtered_count == 0:
+        guidance = f"No {item_name} on this page match the provided filters."
+        if api_has_more:
+            guidance += f" More pages exist — try page={(page or 1) + 1} in case they match there."
+        return guidance
+    # filtered_count > 0 but limit cut every remaining row (e.g. limit=0).
+    return (
+        f"{filtered_count} {item_name} on this page match the provided filters, but limit={limit} hid"
+        " all of them. Raise or remove limit to see them."
+    )
 
 
 def strip_empty_values(data: Any, preserve_empty_lists: bool = True) -> Any:

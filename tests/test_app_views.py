@@ -596,3 +596,147 @@ def test_medication_list_has_no_banner_when_not_truncated() -> None:
     )
 
     assert "More medications exist" not in blob
+
+
+# CH-2444 review finding: allergy_list_view/supplement_list_view/
+# recall_list_view/note_list_view never got the same banner medication_list_view
+# has, so a client reading structured_content would see a complete-looking card
+# for 4 of 5 list widgets even when list_truncated is true.
+
+def test_allergy_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [{"allergen": "Penicillin", "patient_allergy_id": "a1"}],
+             "list_truncated": True},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More allergies exist" in blob
+    assert "not the patient's complete allergy list" in blob
+
+
+def test_allergy_list_has_no_banner_when_not_truncated() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [{"allergen": "Penicillin", "patient_allergy_id": "a1"}],
+             "list_truncated": False},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More allergies exist" not in blob
+
+
+def test_supplement_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"supplements": [{"supplement_name": "Vitamin D", "patient_supplement_id": "s1"}],
+             "list_truncated": True},
+            "supplement_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More supplements exist" in blob
+
+
+def test_recall_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"recall": [{"recall_type": "Annual Physical", "patient_recall_id": "r1"}],
+             "list_truncated": True},
+            "recall_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More recalls exist" in blob
+
+
+def test_note_list_shows_a_truncation_banner_when_flagged() -> None:
+    blob = json.dumps(
+        app_result(
+            {"quick_notes": [{"notes": "Patient called", "quick_notes_id": "n1"}],
+             "list_truncated": True},
+            "note_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "More notes exist" in blob
+
+# Vibhu's PR #47 review: the list widgets showed "No known allergies
+# recorded." (etc.) even when a filter or paging emptied the page, sometimes
+# right under the "More allergies exist" banner — contradictory messaging.
+
+def test_allergy_list_shows_neutral_text_when_filtered_to_empty_on_a_nonempty_page() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [], "total_count": 2, "filtered_count": 0, "list_truncated": False},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No known allergies recorded" not in blob
+    assert "No allergies on this page" in blob
+
+
+def test_allergy_list_shows_real_none_message_when_genuinely_empty() -> None:
+    blob = json.dumps(
+        app_result(
+            {"allergies": [], "total_count": 0, "list_truncated": False},
+            "allergy_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No known allergies recorded" in blob
+
+
+def test_note_list_shows_neutral_text_when_filtered_to_empty_on_a_nonempty_page() -> None:
+    blob = json.dumps(
+        app_result(
+            {"quick_notes": [], "total_count": 5, "filtered_count": 0, "list_truncated": False},
+            "note_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No notes on this page" in blob
+
+
+# Vibhu's PR #47 review: page_context.page arrives as a STRING on the
+# medications endpoint (PatientsAPIUtil.java:5188 does `pageNo+""`), unlike
+# the other four list endpoints — comparing it to `1` raised TypeError for
+# every patient with zero medications on page 1, which app_result turned into
+# a tool error instead of a rendered empty-state card.
+
+def test_medication_list_handles_string_page_without_raising() -> None:
+    blob = json.dumps(
+        app_result(
+            {"medications": [], "total_count": 0, "list_truncated": False,
+             "page_context": {"page": "1", "per_page": "50", "has_more_page": "false"}},
+            "medication_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No medications on the chart" in blob
+
+
+def test_medication_list_shows_neutral_text_on_a_later_string_page() -> None:
+    blob = json.dumps(
+        app_result(
+            {"medications": [], "total_count": 0, "list_truncated": False,
+             "page_context": {"page": "2", "per_page": "50", "has_more_page": "false"}},
+            "medication_list",
+        ).structured_content,
+        ensure_ascii=False,
+    )
+
+    assert "No medications on the chart" not in blob
+    assert "No medications on this page" in blob
