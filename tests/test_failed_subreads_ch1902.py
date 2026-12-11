@@ -77,6 +77,14 @@ def _patch(monkeypatch, module, fake) -> None:
 
 
 # ── Encounter review ───────────────────────────────────────────────────
+#
+# Vitals/diagnoses/medications/supplements/lab_orders/clinical_notes all
+# come from one shared GET /encounters/{id} fetch (CH-2105) instead of five
+# separate /patients/{id}/<field> reads — see
+# tools.encounter_management._fetch_encounter_detail. So a failed read
+# flags every one of those sections together, not independently; the
+# per-section tests below exercise that by varying what the one response
+# contains, not which of several endpoints failed.
 
 def _encounter_responses(signed_copy="Cough x 3 days", current_cc="Cough x 5 days"):
     return {
@@ -86,15 +94,17 @@ def _encounter_responses(signed_copy="Cough x 3 days", current_cc="Cough x 5 day
             "is_approved": "false", "chart_type": "SOAP",
             "chief_complaints": signed_copy,
         }]},
-        "/encounters/e1": {"encounter": {"notes": {"chief_complaints": current_cc}}},
+        "/encounters/e1": {"encounter": {
+            "vital_entry": {"encounter_id": "e1", "vitals": [{"vital_name": "Temp"}]},
+            "diagnoses": [{"encounter_id": "e1", "name": "Flu"}],
+            "medications": [{"encounter_id": "e1", "trade_name": "Tamiflu"}],
+            "supplements": [{"encounter_id": "e1", "supplement_name": "Zinc"}],
+            "lab_order": {"order_tests": [{"encounter_id": "e1", "test_names": "CBC"}]},
+            "notes": {"chief_complaints": current_cc},
+        }},
         "/facilities": {"facilities": [{"facility_id": "f1", "facility_name": "Main St"}]},
         "/patients/p1": {"patient": {"first_name": "Amy", "last_name": "Test"}},
         "/soap/encounters/e1": {"soap_encounter": {"templates": [], "entries": [], "notes": {}}},
-        "/patients/p1/vitals": {"vital_entries": [{"encounter_id": "e1", "vitals": []}]},
-        "/patients/p1/diagnoses": {"patient_diagnoses": [{"encounter_id": "e1", "name": "Flu"}]},
-        "/patients/p1/medications": {"medications": [{"encounter_id": "e1", "trade_name": "Tamiflu"}]},
-        "/patients/p1/supplements": {"supplements": [{"encounter_id": "e1", "supplement_name": "Zinc"}]},
-        "/labs/orders": {"lab_orders": [{"encounter_id": "e1", "test_names": "CBC"}]},
     }
 
 
@@ -105,36 +115,29 @@ async def _review(monkeypatch, fake):
     )
 
 
-SECTIONS = {
-    "vitals": "/patients/p1/vitals",
-    "diagnoses": "/patients/p1/diagnoses",
-    "medications": "/patients/p1/medications",
-    "supplements": "/patients/p1/supplements",
-    "lab_orders": "/labs/orders",
-}
+CLINICAL_SECTIONS = ("vitals", "diagnoses", "medications", "supplements", "lab_orders")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("section", SECTIONS)
 @pytest.mark.parametrize("how", ["error_dict", "raises"])
-async def test_a_failed_section_is_flagged_not_empty(monkeypatch, section, how) -> None:
-    endpoint = SECTIONS[section]
+async def test_a_failed_shared_fetch_flags_every_clinical_section(monkeypatch, how) -> None:
     fake = _FakeAPIClient(
         _encounter_responses(),
-        failing=[endpoint] if how == "error_dict" else [],
-        raising=[endpoint] if how == "raises" else [],
+        failing=["/encounters/e1"] if how == "error_dict" else [],
+        raising=["/encounters/e1"] if how == "raises" else [],
     )
 
     result = await _review(monkeypatch, fake)
     details = result["encounter_details"]
 
-    assert details[f"{section}_unavailable"] is True
-    assert section not in details
-    # The other sections still arrive.
-    for other in SECTIONS:
-        if other != section:
-            assert details[other], other
-            assert f"{other}_unavailable" not in details
+    for section in CLINICAL_SECTIONS:
+        assert details[f"{section}_unavailable"] is True, section
+        assert section not in details
+    assert details["clinical_notes_unavailable"] is True
+    # The signed copy (from the /encounters list, not the failed fetch) is
+    # still used as a fallback.
+    assert details["clinical_notes"] == "Cough x 3 days"
+    assert details["clinical_notes_source"] == "signed_copy"
     assert result["ready_to_sign"] is False
     assert "COULD NOT BE READ" in result["guidance"]
     assert "NOT READY TO SIGN" in result["guidance"]
@@ -144,30 +147,14 @@ async def test_a_failed_section_is_flagged_not_empty(monkeypatch, section, how) 
 @pytest.mark.asyncio
 async def test_a_genuinely_empty_section_stays_an_empty_list(monkeypatch) -> None:
     responses = _encounter_responses()
-    responses["/labs/orders"] = {"lab_orders": []}
-    responses["/patients/p1/vitals"] = {"vital_entries": [{"encounter_id": "other"}]}
+    responses["/encounters/e1"]["encounter"]["lab_order"] = {"order_tests": []}
+    responses["/encounters/e1"]["encounter"]["vital_entry"] = {"encounter_id": "e1", "vitals": []}
 
     details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
 
     assert details["lab_orders"] == []
     assert details["vitals"] == []
     assert not [k for k in details if k.endswith("_unavailable")]
-
-
-@pytest.mark.asyncio
-async def test_a_section_answered_with_a_bare_list_is_read_not_crashed(monkeypatch) -> None:
-    # read_failure counts a bare list as success, so the section helper must
-    # not call .get on it (PR #35 review).
-    responses = _encounter_responses()
-    responses["/labs/orders"] = [
-        {"encounter_id": "e1", "test_names": "CBC"},
-        {"encounter_id": "other", "test_names": "BMP"},
-    ]
-
-    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
-
-    assert [o["test_names"] for o in details["lab_orders"]] == ["CBC"]
-    assert "lab_orders_unavailable" not in details
 
 
 @pytest.mark.asyncio
@@ -183,30 +170,33 @@ async def test_a_complete_review_has_no_flags_and_is_ready(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failed_chief_complaint_read_flags_it_and_marks_the_signed_copy(monkeypatch) -> None:
-    fake = _FakeAPIClient(_encounter_responses(), failing=["/encounters/e1"])
+async def test_missing_notes_shape_flags_chief_complaint_but_not_other_sections(monkeypatch) -> None:
+    # The notes dict itself missing (no physician notes row at all) is a
+    # shape we don't understand, flagged independently of the other
+    # sections in the same successful fetch — they still arrive.
+    responses = _encounter_responses(signed_copy="")
+    del responses["/encounters/e1"]["encounter"]["notes"]
 
-    result = await _review(monkeypatch, fake)
-    details = result["encounter_details"]
-
-    assert details["clinical_notes_unavailable"] is True
-    assert details["clinical_notes"] == "Cough x 3 days"
-    assert details["clinical_notes_source"] == "signed_copy"
-    assert "last signing" in result["guidance"]
-    assert "✓ Clinical notes documented" not in result["summary"]
-
-
-@pytest.mark.asyncio
-async def test_a_failed_chief_complaint_read_with_no_signed_copy_is_still_flagged(monkeypatch) -> None:
-    # Never signed: the list copy is empty, so there is nothing to fall back to.
-    # Without the flag this looked exactly like "no chief complaint".
-    fake = _FakeAPIClient(_encounter_responses(signed_copy=""), failing=["/encounters/e1"])
-
-    details = (await _review(monkeypatch, fake))["encounter_details"]
+    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
 
     assert details["clinical_notes_unavailable"] is True
     assert "clinical_notes" not in details
     assert "clinical_notes_source" not in details
+    assert details["vitals"]
+    assert "vitals_unavailable" not in details
+
+
+@pytest.mark.asyncio
+async def test_missing_notes_shape_falls_back_to_the_signed_copy(monkeypatch) -> None:
+    responses = _encounter_responses()  # signed_copy="Cough x 3 days" default
+    del responses["/encounters/e1"]["encounter"]["notes"]
+
+    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
+
+    assert details["clinical_notes_unavailable"] is True
+    assert details["clinical_notes"] == "Cough x 3 days"
+    assert details["clinical_notes_source"] == "signed_copy"
+    assert details["vitals"]
 
 
 @pytest.mark.asyncio
@@ -223,6 +213,25 @@ async def test_nothing_written_is_read_but_a_reply_without_notes_is_flagged(monk
     no_notes["/encounters/e1"] = {"encounter": {}}
     details = (await _review(monkeypatch, _FakeAPIClient(no_notes)))["encounter_details"]
     assert details["clinical_notes_unavailable"] is True
+    # An empty encounter detail is a successful-but-empty read for every
+    # other section — not itself a failure of those sections.
+    for section in CLINICAL_SECTIONS:
+        assert f"{section}_unavailable" not in details
+
+
+@pytest.mark.asyncio
+async def test_the_minimal_documentation_warning_names_the_real_ids(monkeypatch) -> None:
+    responses = _encounter_responses(signed_copy="", current_cc="")
+    responses["/encounters/e1"]["encounter"].update({
+        "vital_entry": {"encounter_id": "e1", "vitals": []},
+        "diagnoses": [], "medications": [], "supplements": [],
+        "lab_order": {"order_tests": []},
+    })
+    result = await _review(monkeypatch, _FakeAPIClient(responses))
+
+    assert "minimal documentation" in result["guidance"]
+    assert "encounter_id='e1'" in result["guidance"]
+    assert "{encounter_id}" not in result["guidance"]
 
 
 @pytest.mark.asyncio
@@ -259,18 +268,6 @@ async def test_an_unread_note_stops_signing(monkeypatch, endpoint) -> None:
 
     assert result["ready_to_sign"] is False
     assert "NOT READY TO SIGN" in result["guidance"]
-
-
-@pytest.mark.asyncio
-async def test_the_minimal_documentation_warning_names_the_real_ids(monkeypatch) -> None:
-    responses = _encounter_responses(signed_copy="", current_cc="")
-    for endpoint in SECTIONS.values():
-        responses[endpoint] = {}
-    result = await _review(monkeypatch, _FakeAPIClient(responses))
-
-    assert "minimal documentation" in result["guidance"]
-    assert "encounter_id='e1'" in result["guidance"]
-    assert "{encounter_id}" not in result["guidance"]
 
 
 @pytest.mark.asyncio
@@ -499,13 +496,15 @@ def test_a_rejected_request_is_not_told_to_retry() -> None:
 
 
 @pytest.mark.asyncio
-async def test_lab_orders_are_read_from_labs_orders_for_the_patient(monkeypatch) -> None:
-    # There is no /patients/{id}/lab-orders route; the EHR serves lab orders
-    # at /labs/orders, filtered by patient_id (CH-2144).
+async def test_lab_orders_come_from_the_shared_encounter_fetch_not_labs_orders(monkeypatch) -> None:
+    # CH-2144 moved lab orders in the review to /labs/orders (there is no
+    # /patients/{id}/lab-orders route); CH-2105 then moved them again, onto
+    # the single GET /encounters/{id} fetch shared with vitals/diagnoses/
+    # medications/supplements, trusting the server's own encounter_id join
+    # instead of a second per-field read.
     fake = _FakeAPIClient(_encounter_responses())
 
     details = (await _review(monkeypatch, fake))["encounter_details"]
 
-    assert ("/labs/orders", {"patient_id": "p1"}) in fake.calls
-    assert not [e for e, _ in fake.calls if e.endswith("/lab-orders")]
+    assert not [e for e, _ in fake.calls if e == "/labs/orders"]
     assert [o["test_names"] for o in details["lab_orders"]] == ["CBC"]
