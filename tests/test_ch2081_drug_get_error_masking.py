@@ -68,6 +68,8 @@ MEDICATION_RECORD = {
 SUPPLEMENT_RECORD = {
     "patient_supplement_id": "s1",
     "supplement_name": "Vitamin D",
+    # An update refuses to blank a status it can't read (CH-2274).
+    "status": "Active",
 }
 
 

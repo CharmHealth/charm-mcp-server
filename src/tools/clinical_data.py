@@ -1,7 +1,7 @@
 from fastmcp import FastMCP, Context
 from common.auth import resolve_auth
 from common.app_views import app_result
-from typing import Optional, List, Dict, Any, Literal, TypedDict, Union
+from typing import Optional, List, Dict, Any, Literal, TypedDict, Union, Tuple
 from datetime import date
 from pydantic import BaseModel, Field
 
@@ -15,6 +15,7 @@ from api import CharmHealthAPIClient
 from common.utils import build_params_from_locals, strip_empty_values, get_error_response
 from common.filtering import filter_items
 from common.field_validation import check_icd10, decode_boolean_status
+from common.update_merge import log_merge, merge_update
 import logging
 import re
 from telemetry import telemetry, with_tool_metrics
@@ -386,6 +387,101 @@ def _normalize_drug_enum(value: Optional[str], valid_values: tuple, field_name: 
     raise ValueError(f"{field_name}='{value}' is not a valid CharmHealth catalog value")
 
 
+def _matches_supplement(s: Any, record_id: str) -> bool:
+    return isinstance(s, dict) and str(
+        s.get("patient_supplement_id") or s.get("supplement_id")
+    ) == str(record_id)
+
+
+async def _read_supplement(
+    client: CharmHealthAPIClient, patient_id: str, record_id: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Read one supplement before an update. Returns (record, error).
+
+    Tries the single-record read first, whose template returns every field the
+    update writes, under `patient_supplements`. Falls back to the patient's
+    supplement list (key `supplements`), which the tool used before CH-2274.
+    Neither key has been confirmed live yet. A failed list read comes back as
+    the error, so a 4xx or 500 isn't reported as "not found"; (None, None)
+    means the read worked and no supplement matched.
+    """
+    single = await client.get(f"/patients/{patient_id}/supplements/{record_id}")
+    if isinstance(single, dict) and not single.get("error"):
+        for key in ("patient_supplements", "supplements"):
+            found = next((s for s in single.get(key) or [] if _matches_supplement(s, record_id)), None)
+            if found is not None:
+                return found, None
+    listed = await client.get(f"/patients/{patient_id}/supplements")
+    if (err := get_error_response(
+        listed, "supplement", record_id,
+        verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad supplement record_id. Verify the patient_id with findPatients(), then action='list' to recheck the supplement.",
+    )):
+        return None, err
+    return next((s for s in listed.get("supplements") or [] if _matches_supplement(s, record_id)), None), None
+
+
+def _active_flag_to_status(value: Any) -> Optional[str]:
+    """Turn a read's status into the update's "Active"/"Inactive".
+
+    Some EHR reads return the IS_ACTIVE column as-is (true/false), others as
+    the word. Anything unrecognized is treated as unknown, not guessed.
+    """
+    s = str(value).strip().casefold() if value is not None else ""
+    if s in {"true", "1", "active"}:
+        return "Active"
+    if s in {"false", "0", "inactive"}:
+        return "Inactive"
+    return None
+
+
+def _supplement_carry_over(s: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a supplement read to the update's field names.
+
+    `SupplementsBeanImpl.updatePatientSupplement` writes nearly every column on
+    update and stores empty for anything not sent. Without strength and dose
+    form it even re-points the record to a different catalog entry made from
+    the name alone. So everything the read returns is carried over, except:
+
+    - start and end date: the EHR keeps them when they aren't sent;
+    - encounter_id: sending it makes the EHR overwrite the start date with that
+      encounter's date.
+
+    FullScript and MedPax supplements' partner fields aren't carried over.
+    """
+    def text(key: str) -> Optional[str]:
+        v = s.get(key)
+        return str(v) if v is not None and str(v).strip() else None
+
+    def number(key: str) -> Optional[int]:
+        v = text(key)
+        try:
+            return int(float(v)) if v is not None else None
+        except ValueError:
+            return None
+
+    return {
+        "supplement_name": text("supplement_name"),
+        "strength": text("strength"),
+        "dose_form": text("dosage_form") or text("dose_form"),
+        "supplement_type": text("supplement_type"),
+        "manufacturer_id": text("manufacturer_id"),
+        "dosage": text("dosage"),
+        "dosage_unit": text("dosage_unit"),
+        "frequency": text("frequency"),
+        "intake_type": text("intake_type"),
+        "status": _active_flag_to_status(s.get("status")),
+        "route": text("route"),
+        "duration_in_days": number("duration_in_days"),
+        "duration_in_type": text("duration_in_type"),
+        "weaning_schedule": text("weaning_schedule"),
+        "comments": text("comments"),
+        "preparation": text("preparation"),
+        "refills": number("refills"),
+        "quantity": number("dispense_quantity"),
+        "facility_id": text("facility_id"),
+    }
+
+
 @clinical_data_mcp.tool(app=True)
 @with_tool_metrics()
 async def managePatientDrugs(
@@ -405,7 +501,9 @@ async def managePatientDrugs(
     refills: Optional[str] = None,
     start_date: Optional[date] = None,
     end_date: Optional[date] = None,
-    status: Optional[Literal["active", "inactive"]] = "active",
+    # No default: on update, a missing status keeps the current one (CH-2274).
+    # add/prescribe treat a missing status as "active".
+    status: Optional[Literal["active", "inactive"]] = None,
     encounter_id: Optional[str] = None,
 
     # Additional supplement fields
@@ -441,7 +539,7 @@ async def managePatientDrugs(
     Actions:
     - "add": Log a drug (medication/supplement/vitamin) the patient takes — no encounter tie required. Requires drug_name, directions for medications; drug_name, dosage for supplements.
     - "prescribe": Same as "add" but for medication only, and REQUIRES encounter_id — this is what actually marks it as a prescription written during a visit rather than a medication-history log entry. Use this, not "add", when a clinician is writing a new prescription during an encounter. There is no lookup action here to discover real catalog values (drug_details_id, generic_drug_id, etc.) — the practice's drug-catalog lookup endpoint (GET /drug/search) requires an OAuth scope this app's credentials don't carry, confirmed via live testing, not fixable from this tool. drug_name is plain free text; a bad/unmatched name may be rejected by the real API as a catalog mismatch — that's expected, not a bug here.
-    - "update": Modify existing prescription (requires record_id + fields to change). IMPORTANT: drug name and strength CANNOT be changed via update — use discontinue + add instead. Updatable fields: directions, dispense, refills, status.
+    - "update": Modify existing prescription (requires record_id + fields to change). IMPORTANT: drug name and strength CANNOT be changed via update — use discontinue + add instead. Updatable fields: directions, dispense, refills, status. For supplements and vitamins, pass only the fields that change; the rest keep their current values. Leaving status out keeps the current status, so updating a discontinued drug doesn't reactivate it. A field can't be cleared through this tool.
     - "discontinue": Stop drug (requires record_id)
     - "list": Show all patient drugs by type (filter by substance_type, optionally filter by status)
     
@@ -592,7 +690,7 @@ async def managePatientDrugs(
 
                         med_data = [{
                             "drug_name": drug_name,
-                            "is_active": status == "active",
+                            "is_active": status != "inactive",
                             "directions": directions,
                             "dispense": float(quantity) if quantity is not None else 30.0,  # Default 30-day supply
                             "refills": refills or "0",
@@ -774,42 +872,47 @@ async def managePatientDrugs(
                         if response.get("medications"):
                             response["guidance"] = f"Medication {record_id} updated successfully. Changes are now active in the patient's medication profile."
                     else:
-                        # GET current supplement to carry supplement_name — API rejects the PUT without it
-                        current_resp = await client.get(f"/patients/{patient_id}/supplements")
-                        if (err := get_error_response(
-                            current_resp, "supplement", record_id,
-                            verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad supplement record_id. Verify the patient_id with findPatients(), then action='list' to recheck the supplement.",
-                        )):
+                        # The EHR rewrites the whole supplement on update and
+                        # empties what isn't sent (CH-2274). Read it and carry
+                        # the rest over.
+                        current_supp, err = await _read_supplement(client, patient_id, record_id)
+                        if err:
                             return err
-                        current_supps = current_resp.get("supplements", [])
-                        current_supp = next(
-                            (
-                                s for s in current_supps
-                                if str(s.get("supplement_id") or s.get("patient_supplement_id")) == str(record_id)
-                            ),
-                            None,
-                        )
-                        if not current_supp:
+                        if current_supp is None:
                             return {
-                                "error": f"Supplement record {record_id} not found",
+                                "error": f"Supplement record {record_id} not found; nothing was changed.",
                                 "guidance": "Use action='list' to verify the record_id exists for this patient."
                             }
 
-                        update_data: Dict[str, Any] = {
-                            "supplement_name": drug_name or current_supp.get("supplement_name", ""),
+                        changes = {
+                            "supplement_name": drug_name or None,
+                            "dosage": dosage or None,
+                            "strength": strength or None,
+                            "dose_form": dose_form or None,
+                            "dosage_unit": dosage_unit or None,
+                            "status": status.title() if status else None,
+                            "frequency": frequency or None,
+                            "route": route or None,
+                            "intake_type": intake_type or None,
+                            "weaning_schedule": weaning_schedule or None,
+                            "refills": int(refills) if refills and str(refills).isdigit() else None,
+                            "quantity": quantity,
+                            "comments": comments or directions or None,
+                            "start_date": start_date.isoformat() if start_date else None,
+                            "end_date": end_date.isoformat() if end_date else None,
                         }
-                        if dosage:
-                            update_data["dosage"] = dosage
-                        if strength:
-                            update_data["strength"] = strength
-                        if status:
-                            update_data["status"] = status.title()
-                        if frequency:
-                            update_data["frequency"] = frequency
-                        if comments:
-                            update_data["comments"] = comments
-                        elif directions:
-                            update_data["comments"] = directions
+                        update_data, carried = merge_update(_supplement_carry_over(current_supp), changes)
+                        # The EHR sets a supplement with no status to Active,
+                        # so an unreadable status would reactivate it.
+                        # Named by the tool's own parameters.
+                        missing = [arg for field, arg in (("supplement_name", "drug_name"), ("status", "status"))
+                                   if not update_data.get(field)]
+                        if missing:
+                            return {
+                                "error": f"Supplement {record_id} has no current value for {', '.join(missing)}, and the call didn't pass one; nothing was changed.",
+                                "guidance": f"Pass {', '.join(missing)} explicitly.",
+                            }
+                        log_merge(logger, "managePatientDrugs", record_id, changes, carried)
 
                         response = await client.put(f"/patients/{patient_id}/supplements/{record_id}", data=update_data)
 
@@ -864,34 +967,27 @@ async def managePatientDrugs(
                         if response.get("medications"):
                             response["guidance"] = f"Medication {record_id} discontinued. Patient should stop taking this medication. Document discontinuation reason in next encounter with manageEncounter()."
                     else:
-                        # GET current supplement to carry supplement_name — API rejects the PUT without it
-                        current_resp = await client.get(f"/patients/{patient_id}/supplements")
-                        if (err := get_error_response(
-                            current_resp, "supplement", record_id,
-                            verify_guidance="This fetches by patient_id, so a 4xx usually means a bad patient_id, not a bad supplement record_id. Verify the patient_id with findPatients(), then action='list' to recheck the supplement.",
-                        )):
+                        # Discontinue goes through the same full-record update,
+                        # so it reads the supplement and changes only the status
+                        # (CH-2274).
+                        current_supp, err = await _read_supplement(client, patient_id, record_id)
+                        if err:
                             return err
-                        current_supps = current_resp.get("supplements", [])
-                        current_supp = next(
-                            (
-                                s for s in current_supps
-                                if str(s.get("supplement_id") or s.get("patient_supplement_id")) == str(record_id)
-                            ),
-                            None,
-                        )
-                        if not current_supp:
+                        if current_supp is None:
                             return {
-                                "error": f"Supplement record {record_id} not found",
+                                "error": f"Supplement record {record_id} not found; nothing was changed.",
                                 "guidance": "Use action='list' to verify the record_id exists for this patient."
                             }
+                        changes = {"status": "Inactive"}
+                        update_data, carried = merge_update(_supplement_carry_over(current_supp), changes)
+                        if not update_data.get("supplement_name"):
+                            return {
+                                "error": f"Supplement {record_id} has no current name; nothing was changed.",
+                                "guidance": "Use action='list' to check the record.",
+                            }
+                        log_merge(logger, "managePatientDrugs", record_id, changes, carried)
 
-                        response = await client.put(
-                            f"/patients/{patient_id}/supplements/{record_id}",
-                            data={
-                                "supplement_name": current_supp.get("supplement_name", ""),
-                                "status": "Inactive",
-                            },
-                        )
+                        response = await client.put(f"/patients/{patient_id}/supplements/{record_id}", data=update_data)
 
                         if response.get("supplements"):
                             for s in response["supplements"]:
@@ -1133,6 +1229,42 @@ async def managePatientAllergies(
                 "guidance": f"Allergy {action} failed. This is critical safety information - ensure allergies are properly documented before any prescribing."
             }
 
+_DIAGNOSIS_ID_KEYS = ("patient_diagnosis_id", "diagnosis_map_id", "record_id", "id")
+
+
+def _find_diagnosis(response: Any, record_id: str) -> Optional[Dict[str, Any]]:
+    """Pick the diagnosis out of `GET /patients/{id}/diagnoses/{record_id}`.
+
+    The read is for one record, but it answers with a list, like the add and
+    update responses. Match on the record id when the item carries one; accept a
+    lone item that carries no id key at all.
+    """
+    if not isinstance(response, dict):
+        return None
+    items = response.get("patient_diagnoses") or response.get("diagnoses") or []
+    items = [d for d in items if isinstance(d, dict)]
+    for d in items:
+        if any(str(d.get(k)) == str(record_id) for k in _DIAGNOSIS_ID_KEYS if d.get(k) is not None):
+            return d
+    if len(items) == 1 and not any(items[0].get(k) is not None for k in _DIAGNOSIS_ID_KEYS):
+        return items[0]
+    return None
+
+
+def _diagnosis_carry_over(dx: Dict[str, Any]) -> Dict[str, Any]:
+    """The fields a diagnosis update must send again so they aren't erased.
+
+    `PatientsBeanImpl.updateDiagnosis` sets COMMENTS and STATUS on every
+    update, so both are carried over. It only sets FROM_DATE and TO_DATE when
+    they're sent, so those are left out: the EHR keeps them, and sending back
+    the read's copy could change their format.
+    """
+    return {
+        "status": dx.get("status") or dx.get("diagnosis_status"),
+        "comments": dx.get("comments"),
+    }
+
+
 @clinical_data_mcp.tool(app=True)
 @with_tool_metrics()
 async def managePatientDiagnoses(
@@ -1171,7 +1303,7 @@ async def managePatientDiagnoses(
     Actions:
     - "add": Add new diagnosis (requires diagnosis_name, diagnosis_code, code_type)
     - "list": Show all patient diagnoses (optionally filter by status, code type, and/or date range)
-    - "update": Modify existing diagnosis (requires record_id + fields to change)
+    - "update": Modify existing diagnosis (requires record_id + only the fields to change: diagnosis_status, comments, from_date, to_date). Fields you don't pass keep their current values. A field can't be cleared through this tool.
     - "delete": Remove diagnosis (requires record_id). Ask the user if they are sure they want to delete the diagnosis before proceeding.
     
     Code types: "ICD10", "SNOMED"
@@ -1310,16 +1442,36 @@ async def managePatientDiagnoses(
                             "guidance": "Use action='list' to find the diagnosis record_id first."
                         }
                     
-                    update_data = {}
-                    if diagnosis_status:
-                        update_data["status"] = diagnosis_status
-                    if comments:
-                        update_data["comments"] = comments
-                    if from_date:
-                        update_data["from_date"] = from_date
-                    if to_date:
-                        update_data["to_date"] = to_date
-                    
+                    # The EHR writes status and comments on every update, sent or
+                    # not, so an update that leaves one out erases it (CH-2274).
+                    # Read the diagnosis and carry those two over.
+                    current_resp = await client.get(f"/patients/{patient_id}/diagnoses/{record_id}")
+                    if isinstance(current_resp, dict) and current_resp.get("error"):
+                        return {
+                            "error": f"Could not read diagnosis {record_id} before updating it; nothing was changed.",
+                            "guidance": "Use action='list' to verify the record_id exists for this patient.",
+                        }
+                    current_dx = _find_diagnosis(current_resp, record_id)
+                    if current_dx is None:
+                        return {
+                            "error": f"Diagnosis record {record_id} not found; nothing was changed.",
+                            "guidance": "Use action='list' to verify the record_id exists for this patient.",
+                        }
+
+                    changes = {
+                        "status": diagnosis_status or None,
+                        "comments": comments or None,
+                        "from_date": from_date or None,
+                        "to_date": to_date or None,
+                    }
+                    update_data, carried = merge_update(_diagnosis_carry_over(current_dx), changes)
+                    if not update_data.get("status"):
+                        return {
+                            "error": f"Diagnosis {record_id} has no current value for status, and the call didn't pass one; nothing was changed.",
+                            "guidance": "Pass diagnosis_status explicitly.",
+                        }
+                    log_merge(logger, "managePatientDiagnoses", record_id, changes, carried)
+
                     response = await client.put(f"/patients/{patient_id}/diagnoses/{record_id}", data=update_data)
                     if response.get("patient_diagnoses"):
                         status_msg = f" Status updated to '{diagnosis_status}'." if diagnosis_status else ""
