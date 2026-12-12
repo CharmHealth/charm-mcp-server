@@ -275,6 +275,17 @@ async def _fetch_encounter_detail(client, encounter_id):
     expected shape — mirrors _fetch_soap_encounter's contract. Callers must
     never read None as "nothing here"; every <key>_unavailable flag this
     fetch can set exists for that reason.
+
+    "supplements" is the one section this join doesn't fully cover,
+    confirmed live 2026-12-12 (CH-2105 review, veeeceee): it is scoped by
+    encounter_id exactly like medications, but a supplement added without
+    one (a plain patient-level log entry, which the "add" action allows
+    and real patients commonly have) never appears here — confirmed by
+    creating one supplement with an encounter_id and one without, against
+    the same encounter, on a live sandbox: only the linked one came back.
+    See _merge_unlinked_supplements below, which this fetch's caller
+    layers on top to cover that case the same way the pre-CH-2105
+    implementation did.
     """
     try:
         response = await client.get(f"/encounters/{encounter_id}")
@@ -287,6 +298,96 @@ async def _fetch_encounter_detail(client, encounter_id):
     if not isinstance(encounter_detail, dict):
         return None
     return encounter_detail
+
+
+def _dicts_only(records) -> list:
+    """A list field from _fetch_encounter_detail, trusted record shape
+    and all, except that any item which isn't itself a dict (e.g. a
+    stray null the EHR emits) is dropped — the same per-item filter
+    _read_patient_records applied before this file moved to the
+    single-fetch design. Also tolerates records being None or any other
+    non-list value, same as the `or []` it replaces.
+    """
+    if not isinstance(records, list):
+        return []
+    return [r for r in records if isinstance(r, dict)]
+
+
+async def _merge_unlinked_supplements(client, patient_id, encounter_date, linked_supplements):
+    """Fills the one gap _fetch_encounter_detail's encounter_id join leaves
+    in "supplements" (CH-2105 review, veeeceee): a supplement logged
+    without an encounter_id — a plain patient-level entry, which
+    managePatientDrugs(action="add") allows and real patients commonly
+    have — never comes back from GET /encounters/{id} at all, confirmed
+    live against a real sandbox. A second read of
+    /patients/{id}/supplements, restricted to rows this visit's
+    encounter_id join could never have caught and matched to this visit
+    by date, recovers those — the same fallback the pre-CH-2105
+    implementation used, now layered on top of the encounter_id join
+    instead of replacing it.
+
+    Two conditions, both required, not a bare date match:
+
+    1. The candidate's own encounter_id must be empty. /patients/{id}/
+       supplements carries that field too (confirmed live — it was
+       missing from an earlier, since-reset capture of this same
+       endpoint, which is what made the original CH-2105 design think a
+       bare date match was the best available signal). A supplement tied
+       to a *different* encounter is not "unlinked" — it is evidence for
+       that other visit. Also confirmed live: CharmHealth stamps a
+       linked supplement's start_date from its encounter's date, so on a
+       day with more than one encounter, a bare date match pulls in
+       another encounter's supplement by coincidence. The empty-
+       encounter_id check is what keeps this from happening.
+    2. Its date_of_entry or start_date — whichever is set; an entry made
+       with no encounter_id also tends to arrive with no start_date, per
+       the same live capture — must equal this visit's date. Without
+       this, every never-linked supplement the patient has ever logged
+       would reappear on every encounter's review.
+
+    A date match is not the authoritative evidence CH-1352 required for
+    medications (that join is a real foreign key; this isn't) — but for a
+    record type the EHR doesn't reliably tie to a visit, it is the best
+    available evidence, and the alternative is silently dropping the
+    supplement from the review altogether.
+
+    Returns (supplements, ok). ok is False only when this second read
+    itself failed — the caller must then treat the whole section as
+    unverified (not just use the encounter_id-linked list alone), since
+    the two reads together are what make it complete.
+    """
+    try:
+        response = await client.get(f"/patients/{patient_id}/supplements")
+    except Exception as e:
+        logger.warning(f"Could not fetch {patient_id}'s supplements for the visit-date fallback: {e}")
+        return linked_supplements, False
+    if read_failure(response):
+        return linked_supplements, False
+    # read_failure counts a bare list as success, and some of these
+    # /patients/{id}/<field> endpoints answer with one (same caveat
+    # _read_patient_records used to guard against before this file moved
+    # to the single-fetch design) — it is the records themselves, not a
+    # dict to look "supplements" up in.
+    if isinstance(response, list):
+        all_supplements = response
+    elif isinstance(response, dict):
+        all_supplements = response.get("supplements") or []
+    else:
+        return linked_supplements, False
+
+    encounter_date_str = str(encounter_date).split()[0] if encounter_date else None
+    linked_ids = {
+        s.get("patient_supplement_id") for s in linked_supplements
+        if isinstance(s, dict) and s.get("patient_supplement_id")
+    }
+    unlinked_matches = [
+        s for s in all_supplements
+        if isinstance(s, dict)
+        and s.get("patient_supplement_id") not in linked_ids
+        and not s.get("encounter_id")
+        and encounter_date_str and (s.get("date_of_entry") or s.get("start_date")) == encounter_date_str
+    ]
+    return [*linked_supplements, *unlinked_matches], True
 
 
 # The EHR's own encounter["notes"] field names from GET /encounters/{id}
@@ -394,7 +495,10 @@ async def manageEncounter(
     
     For reviewing encounters:
     - Requires: patient_id, encounter_id
-    - Shows comprehensive encounter details including vitals, diagnoses, medications, notes
+    - Shows comprehensive encounter details: vitals, diagnoses, medications, supplements, lab
+      orders, injections, vaccines, imaging orders, addendums, handouts, follow-up items, the
+      chief complaint (clinical_notes), and the encounter's other note fields (additional_notes,
+      informational only — doesn't affect ready_to_sign)
     
     For signing encounters:
     - Requires: patient_id, encounter_id  
@@ -628,18 +732,33 @@ async def manageEncounter(
                         encounter_details["vitals"] = (
                             [vital_entry] if isinstance(vital_entry, dict) and vital_entry.get("vitals") else []
                         )
-                        encounter_details["diagnoses"] = encounter_detail.get("diagnoses") or []
-                        encounter_details["medications"] = encounter_detail.get("medications") or []
-                        encounter_details["supplements"] = encounter_detail.get("supplements") or []
+                        encounter_details["diagnoses"] = _dicts_only(encounter_detail.get("diagnoses"))
+                        encounter_details["medications"] = _dicts_only(encounter_detail.get("medications"))
+                        # The encounter_id join above misses supplements
+                        # logged without one — see _merge_unlinked_supplements.
+                        # A failure here, unlike the sections above, doesn't
+                        # mean nothing was read: it means the encounter_id-
+                        # linked supplements we already have might be an
+                        # incomplete picture, which is exactly what
+                        # supplements_unavailable exists to say.
+                        merged_supplements, supplements_ok = await _merge_unlinked_supplements(
+                            client, patient_id,
+                            encounter_details["encounter_info"].get("encounter_date"),
+                            encounter_detail.get("supplements") or [],
+                        )
+                        if supplements_ok:
+                            encounter_details["supplements"] = merged_supplements
+                        else:
+                            encounter_details["supplements_unavailable"] = True
                         # lab_order.order_tests: one order can carry several
                         # tests, so this is tests, not distinct orders.
-                        encounter_details["lab_orders"] = (encounter_detail.get("lab_order") or {}).get("order_tests") or []
-                        encounter_details["injections"] = encounter_detail.get("injections") or []
-                        encounter_details["vaccines"] = encounter_detail.get("vaccines") or []
-                        encounter_details["image_orders"] = encounter_detail.get("image_orders") or []
-                        encounter_details["addendums"] = encounter_detail.get("addendums") or []
-                        encounter_details["handouts"] = encounter_detail.get("handouts") or []
-                        encounter_details["follow_up"] = encounter_detail.get("follow_up") or []
+                        encounter_details["lab_orders"] = _dicts_only((encounter_detail.get("lab_order") or {}).get("order_tests"))
+                        encounter_details["injections"] = _dicts_only(encounter_detail.get("injections"))
+                        encounter_details["vaccines"] = _dicts_only(encounter_detail.get("vaccines"))
+                        encounter_details["image_orders"] = _dicts_only(encounter_detail.get("image_orders"))
+                        encounter_details["addendums"] = _dicts_only(encounter_detail.get("addendums"))
+                        encounter_details["handouts"] = _dicts_only(encounter_detail.get("handouts"))
+                        encounter_details["follow_up"] = _dicts_only(encounter_detail.get("follow_up"))
 
                         # The chief complaint — same contract and
                         # signed-copy fallback as before (CH-1902), now

@@ -96,8 +96,8 @@ def _encounter_responses(signed_copy="Cough x 3 days", current_cc="Cough x 5 day
         }]},
         "/encounters/e1": {"encounter": {
             "vital_entry": {"encounter_id": "e1", "vitals": [{"vital_name": "Temp"}]},
-            "diagnoses": [{"encounter_id": "e1", "name": "Flu"}],
-            "medications": [{"encounter_id": "e1", "trade_name": "Tamiflu"}],
+            "diagnoses": [{"encounter_id": "e1", "diagnosis_name": "Influenza", "diagnosis_code": "J11.1"}],
+            "medications": [{"encounter_id": "e1", "generic_drug_name": "Oseltamivir"}],
             "supplements": [{"encounter_id": "e1", "supplement_name": "Zinc"}],
             "lab_order": {"order_tests": [{"encounter_id": "e1", "test_names": "CBC"}]},
             "notes": {"chief_complaints": current_cc},
@@ -155,6 +155,117 @@ async def test_a_genuinely_empty_section_stays_an_empty_list(monkeypatch) -> Non
     assert details["lab_orders"] == []
     assert details["vitals"] == []
     assert not [k for k in details if k.endswith("_unavailable")]
+
+
+@pytest.mark.asyncio
+async def test_a_stray_non_dict_item_in_a_passthrough_list_is_dropped_not_crashed(monkeypatch) -> None:
+    # Code review, CH-2105: diagnoses/medications/etc. are passed through
+    # straight from GET /encounters/{id} with no per-item type check,
+    # unlike the deleted _read_patient_records, which filtered every
+    # list to isinstance(r, dict) first.
+    responses = _encounter_responses()
+    responses["/encounters/e1"]["encounter"]["diagnoses"] = [
+        {"encounter_id": "e1", "diagnosis_name": "Influenza"}, None,
+    ]
+    responses["/encounters/e1"]["encounter"]["handouts"] = ["not a dict either"]
+
+    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
+
+    assert details["diagnoses"] == [{"encounter_id": "e1", "diagnosis_name": "Influenza"}]
+    assert details["handouts"] == []
+
+
+# ── Supplements without an encounter link ──────────────────────────────
+#
+# The single GET /encounters/{id} fetch scopes supplements by encounter_id
+# exactly like medications — but a supplement logged without one (a plain
+# patient-level entry, which managePatientDrugs(action="add") explicitly
+# allows) never comes back from that fetch at all, confirmed live against
+# a real sandbox (CH-2105 review, veeeceee). _merge_unlinked_supplements
+# layers a second /patients/{id}/supplements read on top, matched to this
+# visit by its start_date — the same fallback the pre-CH-2105
+# implementation used.
+
+@pytest.mark.asyncio
+async def test_an_unlinked_supplement_on_the_visit_date_is_not_dropped(monkeypatch) -> None:
+    responses = _encounter_responses()  # encounter date is 2026-10-30
+    responses["/patients/p1/supplements"] = {"supplements": [
+        {"patient_supplement_id": "s1", "supplement_name": "Vitamin D", "start_date": "2026-10-30"},
+        {"patient_supplement_id": "s2", "supplement_name": "Fish Oil", "start_date": "2026-09-01"},
+    ]}
+
+    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
+
+    names = {s.get("supplement_name") for s in details["supplements"]}
+    assert names == {"Zinc", "Vitamin D"}  # Zinc: encounter_id-linked; Vitamin D: date-matched
+    assert "supplements_unavailable" not in details
+
+
+@pytest.mark.asyncio
+async def test_a_supplement_linked_to_a_different_encounter_is_not_pulled_in_by_a_shared_date(monkeypatch) -> None:
+    # Confirmed live: CharmHealth stamps a linked supplement's start_date
+    # from its own encounter's date. So on a day with two encounters, a
+    # bare date match (with no encounter_id check) would pull the other
+    # encounter's supplement into this one's review as if it were ours.
+    responses = _encounter_responses()  # this encounter (e1) is dated 2026-10-30
+    responses["/patients/p1/supplements"] = {"supplements": [
+        {
+            "patient_supplement_id": "s_other_encounter", "supplement_name": "Someone Else's Visit's Supplement",
+            "start_date": "2026-10-30", "encounter_id": "e2",
+        },
+    ]}
+
+    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
+
+    names = {s.get("supplement_name") for s in details["supplements"]}
+    assert names == {"Zinc"}
+
+
+@pytest.mark.asyncio
+async def test_a_supplement_already_linked_is_not_duplicated_by_the_fallback(monkeypatch) -> None:
+    responses = _encounter_responses()
+    responses["/encounters/e1"]["encounter"]["supplements"] = [
+        {"encounter_id": "e1", "patient_supplement_id": "s1", "supplement_name": "Zinc"},
+    ]
+    responses["/patients/p1/supplements"] = {"supplements": [
+        {"patient_supplement_id": "s1", "supplement_name": "Zinc", "start_date": "2026-10-30"},
+    ]}
+
+    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
+
+    assert len(details["supplements"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_bare_list_from_the_supplements_fallback_is_read_not_crashed(monkeypatch) -> None:
+    # read_failure counts a bare list as success, and /patients/{id}/
+    # supplements is one of the endpoints that can answer with one — the
+    # same caveat _read_patient_records used to guard against (code
+    # review, CH-2105).
+    responses = _encounter_responses()
+    responses["/patients/p1/supplements"] = [
+        {"patient_supplement_id": "s1", "supplement_name": "Vitamin D", "start_date": "2026-10-30"},
+    ]
+
+    details = (await _review(monkeypatch, _FakeAPIClient(responses)))["encounter_details"]
+
+    names = {s.get("supplement_name") for s in details["supplements"]}
+    assert names == {"Zinc", "Vitamin D"}
+    assert "supplements_unavailable" not in details
+
+
+@pytest.mark.asyncio
+async def test_a_failed_supplement_fallback_read_flags_the_section_unavailable(monkeypatch) -> None:
+    responses = _encounter_responses()
+    fake = _FakeAPIClient(responses, failing=["/patients/p1/supplements"])
+
+    result = await _review(monkeypatch, fake)
+    details = result["encounter_details"]
+
+    assert details["supplements_unavailable"] is True
+    assert "supplements" not in details
+    assert result["ready_to_sign"] is False
+    assert "Supplements" in result["guidance"]
 
 
 @pytest.mark.asyncio

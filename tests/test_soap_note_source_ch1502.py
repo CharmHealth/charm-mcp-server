@@ -17,6 +17,9 @@ Fakes CharmHealthAPIClient — same pattern as test_attached_templates_ch416.py.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from tools import encounter_management
@@ -434,6 +437,44 @@ async def test_vitals_keep_the_visit_entry_shape_cortex_expects(monkeypatch) -> 
     assert result["encounter_details"]["vitals"] == [vital_entry]
 
 
+@pytest.mark.asyncio
+async def test_a_real_encounter_detail_response_passes_through_correctly(monkeypatch) -> None:
+    """Guards against test fixtures drifting from the real API shape
+    (CH-2105 review, veeeceee): earlier fixtures here used made-up keys
+    like "name"/"trade_name" for diagnoses/medications, which cortex
+    doesn't actually read. encounter_detail_sample.json is a sanitized
+    copy of a real GET /encounters/{id} response (ids replaced, every
+    field name and nesting kept) — this asserts the real diagnosis_name/
+    diagnosis_code, generic_product_name, supplement_name/
+    generic_supplement_name, and the 17 real "notes" keys all survive
+    the passthrough untouched."""
+    fixture_path = Path(__file__).parent / "fixtures" / "encounter_detail_sample.json"
+    real_response = json.loads(fixture_path.read_text())
+    real_response.pop("_provenance")
+
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = real_response
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["diagnoses"][0]["diagnosis_name"] == "Essential hypertension"
+    assert details["diagnoses"][0]["diagnosis_code"] == "I10"
+    assert details["diagnoses"][0]["diagnosis_type"] == "ICD10"
+    assert details["medications"][0]["generic_product_name"] == "Lisinopril 10mg"
+    assert details["supplements"][0]["supplement_name"] == "Encounter-Linked Supplement"
+    assert details["supplements"][0]["generic_supplement_name"] == "Encounter-Linked Supplement"
+    # Every real note field _extract_additional_notes expects to find is
+    # actually present in the real response (even though all empty here,
+    # so none end up in additional_notes).
+    real_notes = real_response["encounter"]["notes"]
+    for field in encounter_management._ADDITIONAL_NOTE_FIELDS:
+        assert field in real_notes
+    assert details.get("additional_notes", {}) == {}
+    assert "clinical_notes_unavailable" not in details
+
+
 # ── injections/vaccines/image_orders/addendums/handouts/follow_up — the
 # same single GET /encounters/{id} fetch also carries these, confirmed live
 # against the real backend. Passed through as-is, same trust as medications
@@ -476,6 +517,29 @@ async def test_review_surfaces_the_remaining_encounter_detail_categories(monkeyp
     assert "1 addendum(s)" in "\n".join(result["summary"])
     assert "1 handout(s) given" in "\n".join(result["summary"])
     assert "1 follow-up item(s)" in "\n".join(result["summary"])
+
+
+@pytest.mark.asyncio
+async def test_an_admin_category_alone_does_not_make_it_ready_to_sign(monkeypatch) -> None:
+    """CH-2105's own test case 4: an encounter with only a handout or
+    follow-up item, and no other clinical documentation, must not read as
+    ready to sign — this is the open question the ticket left for a
+    product/clinical call, resolved by keeping admin categories
+    summary-only (CH-2105 review, veeeceee / claude[bot])."""
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "handouts": [{"handout_name": "GAD patient education"}],
+        "follow_up": [{"follow_up_notes": "Return in 4 weeks"}],
+        "notes": {},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["ready_to_sign"] is False
+    assert "action='sign'" not in result["guidance"]
+    assert "minimal documentation" in result["guidance"]
 
 
 @pytest.mark.asyncio
