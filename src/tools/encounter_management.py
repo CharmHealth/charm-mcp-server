@@ -158,51 +158,45 @@ def _describe_soap_note_source(encounter_details: dict) -> str:
     return "SOAP Note: no entries or free-text notes documented on this encounter."
 
 
-# The review's per-encounter sections: response key -> (label, endpoint, query
-# params, the keys the endpoint may answer under). {patient_id} is filled in
-# for both. Each is read on its own, and a failed read sets <key>_unavailable
-# instead of an empty list (CH-1902), because an empty list here reads as
-# "nothing documented" to whoever signs. Lab orders live at /labs/orders, the
-# route list_orders uses; there is no /patients/{id}/lab-orders (CH-2144).
-_REVIEW_SECTIONS = {
-    "vitals": ("Vitals", "/patients/{patient_id}/vitals", None, ("vital_entries", "vitals")),
-    "diagnoses": ("Diagnoses", "/patients/{patient_id}/diagnoses", None, ("patient_diagnoses", "diagnoses")),
-    "medications": ("Medications", "/patients/{patient_id}/medications", None, ("medications",)),
-    "supplements": ("Supplements", "/patients/{patient_id}/supplements", None, ("supplements",)),
-    "lab_orders": ("Lab orders", "/labs/orders", {"patient_id": "{patient_id}"}, ("lab_orders",)),
+# Clinical sections read from the single GET /encounters/{id} fetch below
+# (CH-2105). CharmEHR's UI makes these four plus lab orders read-only once
+# an encounter is signed, and the signed visit-summary PDF includes them,
+# so they are part of what a clinician signs. A failed read sets
+# <key>_unavailable instead of leaving the key as an empty list, because an
+# empty list here reads as "nothing documented" to whoever signs.
+_CLINICAL_SECTION_LABELS = {
+    "vitals": "Vitals",
+    "diagnoses": "Diagnoses",
+    "medications": "Medications",
+    "supplements": "Supplements",
+    "lab_orders": "Lab orders",
+}
+
+# The administrative categories the same fetch also carries (CH-2105) —
+# display-only. A handout, follow-up item, injection, vaccine, imaging
+# order or addendum isn't clinical documentation a clinician attests to by
+# signing, so these never factor into _SIGN_BLOCKING or ready_to_sign; an
+# unread one is still listed so the guidance doesn't call it "none
+# documented" when it is really "unknown" (CH-2105 review, veeeceee).
+_ADMIN_SECTION_LABELS = {
+    "injections": "Injections",
+    "vaccines": "Vaccines",
+    "image_orders": "Imaging orders",
+    "addendums": "Addendums",
+    "handouts": "Handouts",
+    "follow_up": "Follow-up items",
 }
 
 # Labels for every flag the review can set, in the order the guidance lists them.
 _UNAVAILABLE_LABELS = {
     "patient_info": "Patient demographics",
     "facility_name": "Facility name",
-    **{key: label for key, (label, _, _, _) in _REVIEW_SECTIONS.items()},
+    **_CLINICAL_SECTION_LABELS,
+    **_ADMIN_SECTION_LABELS,
     "clinical_notes": "Chief complaint",
     "attached_templates": "SOAP templates",
     "soap_note": "SOAP note",
 }
-
-
-async def _read_patient_records(client, patient_id, path, params, keys):
-    """(records, None) when the read worked, (None, reason) when it failed."""
-    endpoint = path.format(patient_id=patient_id)
-    query = {k: v.format(patient_id=patient_id) for k, v in params.items()} if params else None
-    try:
-        response = await client.get(endpoint, params=query)
-    except Exception as e:
-        return None, str(e)[:200]
-    if reason := read_failure(response):
-        return None, reason
-    # read_failure counts a bare list as success, and some endpoints answer
-    # with one, so it is the records themselves, not a dict to look keys up in.
-    if isinstance(response, list):
-        return [r for r in response if isinstance(r, dict)], None
-    if not isinstance(response, dict):
-        return None, f"unexpected response type {type(response).__name__}"
-    for key in keys:
-        if response.get(key):
-            return [r for r in response[key] if isinstance(r, dict)], None
-    return [], None
 
 
 # Sections that, unread, make the review not ready to sign: the note, plus the
@@ -211,9 +205,11 @@ async def _read_patient_records(client, patient_id, path, params, keys):
 # medications and supplements read-only on a signed encounter, and the signed
 # visit-summary PDF includes them, so they are part of what a clinician signs.
 # Facility name and patient demographics are labels: the encounter's facility
-# id and patient are known either way. Vibhu's call, 2026-10-31 (CH-1902).
+# id and patient are known either way. The administrative categories above
+# are display-only, not blocking — a handout or follow-up note alone isn't
+# clinical documentation. Vibhu's call, 2026-10-31 (CH-1902).
 _SIGN_BLOCKING = frozenset({
-    "clinical_notes", "attached_templates", "soap_note", *_REVIEW_SECTIONS,
+    "clinical_notes", "attached_templates", "soap_note", *_CLINICAL_SECTION_LABELS,
 })
 
 
@@ -254,6 +250,183 @@ def _describe_unavailable(encounter_details: dict) -> str:
             "and edited since. Say so when showing it, and retry the review to get the current text."
         )
     return "\n                ".join(lines)
+
+
+async def _fetch_encounter_detail(client, encounter_id):
+    """The raw encounter payload from GET /encounters/{id} — vitals,
+    diagnoses, medications, supplements, lab orders, injections, vaccines,
+    image orders, addendums, handouts, follow-up items and clinical notes
+    all come from this one call, confirmed live against the real backend's
+    APIRequestByGet.xml routing GET /encounters/(\\d+) to
+    ChartsAPIHandler.fetchChartNoteDetails.
+
+    That handler scopes each of these to the real encounter_id server-side
+    via an actual join (e.g. fetchMedicationListForPatients filters on
+    ConsultationMedicationMap.CONSULTATION_ID = encounterId, not a date
+    heuristic) — the same evidentiary guarantee CH-1352 enforced
+    client-side against the old /patients/{id}/medications-based
+    implementation, now done authoritatively server-side. This replaces
+    both the five separate per-field over-fetch-then-filter calls
+    (vitals/diagnoses/medications/supplements/lab-orders) and the separate
+    chief-complaint-only read: all of it is the same one encounter, so one
+    fetch serves it instead of hitting GET /encounters/{id} twice.
+
+    Returns None only when the read failed or the response doesn't have the
+    expected shape — mirrors _fetch_soap_encounter's contract. Callers must
+    never read None as "nothing here"; every <key>_unavailable flag this
+    fetch can set exists for that reason.
+
+    "supplements" is the one section this join doesn't fully cover,
+    confirmed live 2026-12-12 (CH-2105 review, veeeceee): it is scoped by
+    encounter_id exactly like medications, but a supplement added without
+    one (a plain patient-level log entry, which the "add" action allows
+    and real patients commonly have) never appears here — confirmed by
+    creating one supplement with an encounter_id and one without, against
+    the same encounter, on a live sandbox: only the linked one came back.
+    See _merge_unlinked_supplements below, which this fetch's caller
+    layers on top to cover that case the same way the pre-CH-2105
+    implementation did.
+    """
+    try:
+        response = await client.get(f"/encounters/{encounter_id}")
+    except Exception as e:
+        logger.warning(f"Could not fetch encounter detail: {e}")
+        return None
+    if isinstance(response, dict) and response.get("error"):
+        return None
+    encounter_detail = response.get("encounter") if isinstance(response, dict) else None
+    if not isinstance(encounter_detail, dict):
+        return None
+    return encounter_detail
+
+
+def _dicts_only(records) -> list:
+    """A list field from _fetch_encounter_detail, trusted record shape
+    and all, except that any item which isn't itself a dict (e.g. a
+    stray null the EHR emits) is dropped — the same per-item filter
+    _read_patient_records applied before this file moved to the
+    single-fetch design. Also tolerates records being None or any other
+    non-list value, same as the `or []` it replaces.
+    """
+    if not isinstance(records, list):
+        return []
+    return [r for r in records if isinstance(r, dict)]
+
+
+async def _merge_unlinked_supplements(client, patient_id, encounter_date, linked_supplements):
+    """Fills the one gap _fetch_encounter_detail's encounter_id join leaves
+    in "supplements" (CH-2105 review, veeeceee): a supplement logged
+    without an encounter_id — a plain patient-level entry, which
+    managePatientDrugs(action="add") allows and real patients commonly
+    have — never comes back from GET /encounters/{id} at all, confirmed
+    live against a real sandbox. A second read of
+    /patients/{id}/supplements, restricted to rows this visit's
+    encounter_id join could never have caught and matched to this visit
+    by date, recovers those — the same fallback the pre-CH-2105
+    implementation used, now layered on top of the encounter_id join
+    instead of replacing it.
+
+    Two conditions, both required, not a bare date match:
+
+    1. The candidate's own encounter_id must be empty. /patients/{id}/
+       supplements carries that field too (confirmed live — it was
+       missing from an earlier, since-reset capture of this same
+       endpoint, which is what made the original CH-2105 design think a
+       bare date match was the best available signal). A supplement tied
+       to a *different* encounter is not "unlinked" — it is evidence for
+       that other visit. Also confirmed live: CharmHealth stamps a
+       linked supplement's start_date from its encounter's date, so on a
+       day with more than one encounter, a bare date match pulls in
+       another encounter's supplement by coincidence. The empty-
+       encounter_id check is what keeps this from happening.
+    2. Its date_of_entry or start_date — whichever is set; an entry made
+       with no encounter_id also tends to arrive with no start_date, per
+       the same live capture — must equal this visit's date. Without
+       this, every never-linked supplement the patient has ever logged
+       would reappear on every encounter's review.
+
+    A date match is not the authoritative evidence CH-1352 required for
+    medications (that join is a real foreign key; this isn't) — but for a
+    record type the EHR doesn't reliably tie to a visit, it is the best
+    available evidence, and the alternative is silently dropping the
+    supplement from the review altogether.
+
+    Returns (supplements, ok). ok is False only when this second read
+    itself failed — the caller must then treat the whole section as
+    unverified (not just use the encounter_id-linked list alone), since
+    the two reads together are what make it complete.
+    """
+    try:
+        response = await client.get(f"/patients/{patient_id}/supplements")
+    except Exception as e:
+        logger.warning(f"Could not fetch {patient_id}'s supplements for the visit-date fallback: {e}")
+        return linked_supplements, False
+    if read_failure(response):
+        return linked_supplements, False
+    # read_failure counts a bare list as success, and some of these
+    # /patients/{id}/<field> endpoints answer with one (same caveat
+    # _read_patient_records used to guard against before this file moved
+    # to the single-fetch design) — it is the records themselves, not a
+    # dict to look "supplements" up in.
+    if isinstance(response, list):
+        all_supplements = response
+    elif isinstance(response, dict):
+        all_supplements = response.get("supplements") or []
+    else:
+        return linked_supplements, False
+
+    encounter_date_str = str(encounter_date).split()[0] if encounter_date else None
+    linked_ids = {
+        s.get("patient_supplement_id") for s in linked_supplements
+        if isinstance(s, dict) and s.get("patient_supplement_id")
+    }
+    unlinked_matches = [
+        s for s in all_supplements
+        if isinstance(s, dict)
+        and s.get("patient_supplement_id") not in linked_ids
+        and not s.get("encounter_id")
+        and encounter_date_str and (s.get("date_of_entry") or s.get("start_date")) == encounter_date_str
+    ]
+    return [*linked_supplements, *unlinked_matches], True
+
+
+# The EHR's own encounter["notes"] field names from GET /encounters/{id}
+# (confirmed live), besides chief_complaints (clinical_notes' own contract
+# field, read separately below) — a different, free-text intake/history
+# note from the SOAP note (soap_notes above, sourced from
+# /soap/encounters/{id}). Kept as the EHR's own names, same rationale as
+# _SOAP_NOTE_FIELDS: don't rename a response contract field for
+# readability. Informational only (additional_notes below): unlike
+# clinical_notes, none of these factor into clinical_summary_items or
+# ready_to_sign — a nurse note, diet instructions, or a self-note alone
+# isn't clinical documentation a clinician attests to by signing (CH-2105
+# review, veeeceee).
+_ADDITIONAL_NOTE_FIELDS = (
+    "symptoms",
+    "history_of_present_illness",
+    "past_medical_history",
+    "family_and_social_history",
+    "family_history",
+    "social_history",
+    "physical_examination",
+    "review_of_systems",
+    "assessment_notes",
+    "treatment_notes",
+    "follow_up_appointment",
+    "instructions",
+    "diets",
+    "life_style",
+    "nurse_notes",
+    "self_notes",
+)
+
+
+def _extract_additional_notes(notes: dict) -> dict:
+    """additional_notes: the EHR's field names, raw strings (HTML
+    included), omitting fields that are null or empty. Mirrors
+    _extract_soap_notes' contract for the separate SOAP note object.
+    """
+    return {field: notes[field] for field in _ADDITIONAL_NOTE_FIELDS if notes.get(field)}
 
 
 def _next_template_position(templates) -> int:
@@ -322,7 +495,10 @@ async def manageEncounter(
     
     For reviewing encounters:
     - Requires: patient_id, encounter_id
-    - Shows comprehensive encounter details including vitals, diagnoses, medications, notes
+    - Shows comprehensive encounter details: vitals, diagnoses, medications, supplements, lab
+      orders, injections, vaccines, imaging orders, addendums, handouts, follow-up items, the
+      chief complaint (clinical_notes), and the encounter's other note fields (additional_notes,
+      informational only — doesn't affect ready_to_sign)
     
     For signing encounters:
     - Requires: patient_id, encounter_id  
@@ -526,112 +702,162 @@ async def manageEncounter(
                         encounter_details["soap_entries"] = _extract_soap_entries(soap_encounter)
                         encounter_details["soap_notes"] = _extract_soap_notes(soap_encounter)
 
-                    # The five per-encounter sections. A failed read sets
-                    # <section>_unavailable and leaves the key out; a read that
-                    # worked and matched nothing stays []. The client returns
-                    # {"error": ...} rather than raising, so the old except
-                    # blocks almost never ran and a failure became [] (CH-1902).
-                    encounter_id_str = str(encounter_id)
-                    encounter_date_str = str(encounter_details["encounter_info"]["encounter_date"]).split()[0] if encounter_details["encounter_info"]["encounter_date"] else None
-                    for key, (label, path, params, response_keys) in _REVIEW_SECTIONS.items():
-                        records, reason = await _read_patient_records(client, patient_id, path, params, response_keys)
-                        if records is None:
-                            logger.error(f"Error fetching {key} for the encounter review: {reason}")
+                    # Vitals/diagnoses/medications/supplements/lab orders/
+                    # injections/vaccines/image orders/addendums/handouts/
+                    # follow-up/clinical notes — one read of
+                    # GET /encounters/{id}, scoped to this encounter
+                    # server-side (see _fetch_encounter_detail), replacing
+                    # both the five per-field over-fetch-then-filter calls
+                    # and the separate chief-complaint-only read: they
+                    # would otherwise hit the same endpoint twice. A failed
+                    # read sets every section's <key>_unavailable instead
+                    # of leaving it empty — same invariant as the SOAP read
+                    # above, now covering this whole bundle since they
+                    # share one fetch.
+                    encounter_detail = await _fetch_encounter_detail(client, encounter_id)
+                    notes = None
+                    if encounter_detail is None:
+                        for key in (*_CLINICAL_SECTION_LABELS, *_ADMIN_SECTION_LABELS):
                             encounter_details[f"{key}_unavailable"] = True
-                            continue
-                        if key in ("vitals", "diagnoses"):
-                            matched = [r for r in records if str(r.get("encounter_id")) == encounter_id_str]
-                        else:
-                            matched = [
-                                r for r in records
-                                if r.get("encounter_id") and str(r.get("encounter_id")) == encounter_id_str
-                            ]
-                        # Supplements are often recorded without an encounter
-                        # id, so fall back to ones started on the visit date.
-                        if key == "supplements" and not matched and encounter_date_str:
-                            matched = [r for r in records if r.get("start_date") == encounter_date_str]
-                        encounter_details[key] = matched
-
-                    # Get clinical notes. The list's chief_complaints is a copy
-                    # taken when the encounter is signed: empty until the first
-                    # sign, and the old text after an unlock and edit. The
-                    # single-encounter read returns what is saved now, on SOAP
-                    # charts too, though the API docs list it for Quick, Brief and
-                    # Comprehensive only. A successful read is used even when it
-                    # is empty, so a cleared chief complaint does not bring the
-                    # stale copy back: the EHR sends "" for a cleared one. It
-                    # leaves the key out only when the encounter has no physician
-                    # notes row; then nothing is saved now, and the signed copy is
-                    # kept, labeled as such.
-                    #
-                    # A failed read always sets clinical_notes_unavailable. If the
-                    # signed copy has text, it is included too, marked with
-                    # clinical_notes_source="signed_copy" so every surface can say
-                    # it is the last signed version (CH-1902, Vibhu's call
-                    # 2026-10-31: more informative than nothing, as long as the
-                    # surfaces label it). Without the flag, a failed read on a
-                    # never-signed encounter looked like "no chief complaint".
-                    clinical_notes = None
-                    notes_failed = False
-                    no_saved_notes = False
-                    try:
-                        single_response = await client.get(f"/encounters/{encounter_id}")
-                        current_notes = None
-                        if not read_failure(single_response):
-                            current_notes = (single_response.get("encounter") or {}).get("notes")
-                        if isinstance(current_notes, dict) and "chief_complaints" in current_notes:
-                            clinical_notes = current_notes["chief_complaints"]
-                        elif isinstance(current_notes, dict):
-                            no_saved_notes = True
-                        else:
-                            notes_failed = True
-                    except Exception as e:
-                        logger.warning(f"Error fetching encounter {encounter_id}: {e}")
-                        notes_failed = True
-                    if notes_failed:
-                        logger.warning(
-                            f"Encounter {encounter_id}: current chief complaint unavailable; "
-                            "flagging it, with the signed copy if there is one"
-                        )
                         encounter_details["clinical_notes_unavailable"] = True
                         signed_copy = found_encounter.get("chief_complaints")
                         if signed_copy:
                             encounter_details["clinical_notes"] = signed_copy
                             encounter_details["clinical_notes_source"] = "signed_copy"
-                    elif no_saved_notes:
-                        signed_copy = found_encounter.get("chief_complaints")
-                        if signed_copy:
-                            encounter_details["clinical_notes"] = signed_copy
-                            encounter_details["clinical_notes_source"] = "signed_copy"
-                    elif clinical_notes:
-                        encounter_details["clinical_notes"] = clinical_notes
-                    
-                    # Create summary for review
+                    else:
+                        vital_entry = encounter_detail.get("vital_entry")
+                        # cortex's vitals widget expects visit entries — a
+                        # list of {"encounter_id", "vitals": [...]} — not a
+                        # flat list of readings (CH-2105 review, veeeceee).
+                        encounter_details["vitals"] = (
+                            [vital_entry] if isinstance(vital_entry, dict) and vital_entry.get("vitals") else []
+                        )
+                        encounter_details["diagnoses"] = _dicts_only(encounter_detail.get("diagnoses"))
+                        encounter_details["medications"] = _dicts_only(encounter_detail.get("medications"))
+                        # The encounter_id join above misses supplements
+                        # logged without one — see _merge_unlinked_supplements.
+                        # A failure here, unlike the sections above, doesn't
+                        # mean nothing was read: it means the encounter_id-
+                        # linked supplements we already have might be an
+                        # incomplete picture, which is exactly what
+                        # supplements_unavailable exists to say.
+                        merged_supplements, supplements_ok = await _merge_unlinked_supplements(
+                            client, patient_id,
+                            encounter_details["encounter_info"].get("encounter_date"),
+                            encounter_detail.get("supplements") or [],
+                        )
+                        if supplements_ok:
+                            encounter_details["supplements"] = merged_supplements
+                        else:
+                            encounter_details["supplements_unavailable"] = True
+                        # lab_order.order_tests: one order can carry several
+                        # tests, so this is tests, not distinct orders.
+                        encounter_details["lab_orders"] = _dicts_only((encounter_detail.get("lab_order") or {}).get("order_tests"))
+                        encounter_details["injections"] = _dicts_only(encounter_detail.get("injections"))
+                        encounter_details["vaccines"] = _dicts_only(encounter_detail.get("vaccines"))
+                        encounter_details["image_orders"] = _dicts_only(encounter_detail.get("image_orders"))
+                        encounter_details["addendums"] = _dicts_only(encounter_detail.get("addendums"))
+                        encounter_details["handouts"] = _dicts_only(encounter_detail.get("handouts"))
+                        encounter_details["follow_up"] = _dicts_only(encounter_detail.get("follow_up"))
+
+                        # The chief complaint — same contract and
+                        # signed-copy fallback as before (CH-1902), now
+                        # read from this fetch instead of a second
+                        # GET /encounters/{id}. The list's chief_complaints
+                        # is a copy taken at the last signing: empty until
+                        # the first sign, and the old text after an unlock
+                        # and edit. A successful read is used even when
+                        # empty, so a cleared chief complaint doesn't bring
+                        # the stale copy back — the EHR sends "" for a
+                        # cleared one. The key is left out only when the
+                        # encounter has no physician notes row at all; then
+                        # the signed copy is kept, labeled as such.
+                        notes = encounter_detail.get("notes")
+                        if isinstance(notes, dict) and "chief_complaints" in notes:
+                            clinical_notes = notes["chief_complaints"]
+                            if clinical_notes:
+                                encounter_details["clinical_notes"] = clinical_notes
+                        elif isinstance(notes, dict):
+                            signed_copy = found_encounter.get("chief_complaints")
+                            if signed_copy:
+                                encounter_details["clinical_notes"] = signed_copy
+                                encounter_details["clinical_notes_source"] = "signed_copy"
+                        else:
+                            logger.warning(
+                                f"Encounter {encounter_id}: current chief complaint unavailable; "
+                                "flagging it, with the signed copy if there is one"
+                            )
+                            encounter_details["clinical_notes_unavailable"] = True
+                            signed_copy = found_encounter.get("chief_complaints")
+                            if signed_copy:
+                                encounter_details["clinical_notes"] = signed_copy
+                                encounter_details["clinical_notes_source"] = "signed_copy"
+                        if isinstance(notes, dict):
+                            encounter_details["additional_notes"] = _extract_additional_notes(notes)
+
+                    # Create summary for review. The administrative
+                    # categories (injections/vaccines/image_orders/
+                    # addendums/handouts/follow_up/additional_notes) go in
+                    # summary_items for display only — they don't belong in
+                    # clinical_summary_items, which drives ready_to_sign:
+                    # none of them are clinical documentation a clinician
+                    # attests to by signing (CH-2105 review, veeeceee).
                     summary_items = []
+                    clinical_summary_items = []
                     if encounter_details.get("vitals"):
-                        summary_items.append(f"✓ {len(encounter_details['vitals'])} vital sign(s) recorded")
+                        line = f"✓ {len(encounter_details['vitals'])} vital sign(s) recorded"
+                        summary_items.append(line)
+                        clinical_summary_items.append(line)
                     if encounter_details.get("diagnoses"):
-                        summary_items.append(f"✓ {len(encounter_details['diagnoses'])} diagnosis/diagnoses documented")
+                        line = f"✓ {len(encounter_details['diagnoses'])} diagnosis/diagnoses documented"
+                        summary_items.append(line)
+                        clinical_summary_items.append(line)
                     if encounter_details.get("medications"):
-                        summary_items.append(f"✓ {len(encounter_details['medications'])} medication(s) prescribed/reviewed")
+                        line = f"✓ {len(encounter_details['medications'])} medication(s) prescribed/reviewed"
+                        summary_items.append(line)
+                        clinical_summary_items.append(line)
                     if encounter_details.get("supplements"):
-                        summary_items.append(f"✓ {len(encounter_details['supplements'])} supplement(s) documented")
+                        line = f"✓ {len(encounter_details['supplements'])} supplement(s) documented"
+                        summary_items.append(line)
+                        clinical_summary_items.append(line)
                     if encounter_details.get("lab_orders"):
-                        summary_items.append(f"✓ {len(encounter_details['lab_orders'])} lab order(s)")
+                        line = f"✓ {len(encounter_details['lab_orders'])} lab test(s) ordered"
+                        summary_items.append(line)
+                        clinical_summary_items.append(line)
+                    if encounter_details.get("injections"):
+                        summary_items.append(f"✓ {len(encounter_details['injections'])} injection(s)")
+                    if encounter_details.get("vaccines"):
+                        summary_items.append(f"✓ {len(encounter_details['vaccines'])} vaccine(s)")
+                    if encounter_details.get("image_orders"):
+                        summary_items.append(f"✓ {len(encounter_details['image_orders'])} imaging order(s)")
+                    if encounter_details.get("addendums"):
+                        summary_items.append(f"✓ {len(encounter_details['addendums'])} addendum(s)")
+                    if encounter_details.get("handouts"):
+                        summary_items.append(f"✓ {len(encounter_details['handouts'])} handout(s) given")
+                    if encounter_details.get("follow_up"):
+                        summary_items.append(f"✓ {len(encounter_details['follow_up'])} follow-up item(s)")
+                    if encounter_details.get("additional_notes"):
+                        summary_items.append("✓ Additional notes recorded (see additional_notes)")
                     if encounter_details.get("clinical_notes") and not encounter_details.get("clinical_notes_unavailable"):
-                        summary_items.append("✓ Clinical notes documented")
+                        line = "✓ Clinical notes documented"
+                        summary_items.append(line)
+                        clinical_summary_items.append(line)
                     soap_entry_count = len(encounter_details.get("soap_entries") or [])
                     soap_note_count = len(encounter_details.get("soap_notes") or {})
                     if soap_entry_count or soap_note_count:
-                        summary_items.append(
-                            f"✓ SOAP note: {soap_entry_count} entry/entries, {soap_note_count} note field(s) documented"
-                        )
+                        line = f"✓ SOAP note: {soap_entry_count} entry/entries, {soap_note_count} note field(s) documented"
+                        summary_items.append(line)
+                        clinical_summary_items.append(line)
 
                     # Check if already signed
                     is_signed = encounter_details["encounter_info"]["status"] == "signed"
                     unavailable = _unavailable_sections(encounter_details)
                     blocking = _blocking_unavailable(encounter_details)
-                    ready_to_sign = len(summary_items) > 0 and not is_signed and not blocking
+                    # clinical_summary_items, not summary_items: an
+                    # administrative item alone (a handout, a follow-up
+                    # note, a self-note) must not make this ready to sign
+                    # (CH-2105 review, veeeceee).
+                    ready_to_sign = len(clinical_summary_items) > 0 and not is_signed and not blocking
                     if is_signed:
                         next_step = "SIGNED: This encounter is already signed."
                     elif ready_to_sign:
@@ -700,6 +926,11 @@ async def manageEncounter(
                     if soap_encounter is not None:
                         review_response["encounter_details"]["soap_notes"] = encounter_details["soap_notes"]
                         review_response["encounter_details"]["soap_entries"] = encounter_details["soap_entries"]
+                    # Same reinsertion, same reason — additional_notes == {}
+                    # on a successful-but-empty read must stay present and
+                    # distinguishable from a read that never happened.
+                    if isinstance(notes, dict):
+                        review_response["encounter_details"]["additional_notes"] = encounter_details.get("additional_notes", {})
                     return review_response
             
                 case "sign":

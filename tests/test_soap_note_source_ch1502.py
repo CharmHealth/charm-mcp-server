@@ -17,6 +17,9 @@ Fakes CharmHealthAPIClient — same pattern as test_attached_templates_ch416.py.
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from tools import encounter_management
@@ -56,7 +59,13 @@ def _base_responses(soap=None, encounter_date="2026-09-21", medications=None):
             "chart_type": "SOAP",
         }]},
         "/patients/p1": {"patient": {"first_name": "Amy", "last_name": "Test"}},
-        "/patients/p1/medications": {"medications": medications or []},
+        # Vitals/diagnoses/medications/supplements/lab-orders/clinical_notes
+        # all now come from this one call (confirmed against
+        # ChartsAPIHandler.fetchChartNoteDetails) instead of five separate
+        # /patients/{id}/<field> fetches — see the "medication date-fallback
+        # removal" tests below for why trusting this response wholesale is
+        # safe: the backend already scopes it by a real encounter_id join.
+        "/encounters/e1": {"encounter": {"medications": medications or [], "notes": {}}},
     }
     if soap is not None:
         responses["/soap/encounters/e1"] = soap
@@ -257,39 +266,416 @@ async def test_soap_fetch_exception_also_sets_unavailable(monkeypatch) -> None:
     assert "error" not in result
 
 
-# ── medication date-fallback removal ────────────────────────────────────
+# ── clinical_notes / additional_notes — same invariant, same pattern,
+# mirrored for the GET /encounters/{id} fetch that now also supplies
+# vitals/diagnoses/medications/supplements/lab_orders/injections/vaccines/
+# image_orders/addendums/handouts/follow_up alongside the chief complaint.
+# clinical_notes keeps its original contract unchanged (the chief
+# complaint, a plain string); the other 11 of 17 note fields CH-2105 stops
+# dropping go to the new additional_notes key, informational only — they
+# never factor into clinical_summary_items or ready_to_sign (CH-2105
+# review, veeeceee: a nurse note or self-note alone isn't clinical
+# documentation a clinician attests to by signing).
+# A failed fetch sets every section's own <key>_unavailable (not one
+# generic flag), so cortex's existing per-section reads from #35
+# (vitals_unavailable, diagnoses_unavailable, clinical_notes_unavailable,
+# ...) see it too, and the chief complaint's signed-copy fallback still
+# applies (CH-1902).
 
 
 @pytest.mark.asyncio
-async def test_medications_no_longer_fall_back_to_date_matching(monkeypatch) -> None:
-    """A medication without this encounter's encounter_id used to be pulled
-    in anyway if its date_of_entry/start_date matched the encounter's date.
-    Per the CH-1352 evidence model, a date match isn't a real encounter_id
-    and must not be reported as belonging to this encounter."""
-    same_day_but_different_encounter = {
-        "drug_name": "Sertraline", "encounter_id": "other-encounter",
-        "date_of_entry": "2026-09-21", "start_date": "2026-09-21",
+async def test_review_surfaces_clinical_notes(monkeypatch) -> None:
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "notes": {
+            "chief_complaints": "<div>Persistent worry.</div>",
+            "symptoms": "<div>Restlessness.</div>",
+            "history_of_present_illness": None,
+            "past_medical_history": "",
+        },
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["clinical_notes"] == "<div>Persistent worry.</div>"
+    assert details["additional_notes"] == {"symptoms": "<div>Restlessness.</div>"}
+    assert "clinical_notes_unavailable" not in details
+
+
+@pytest.mark.asyncio
+async def test_empty_clinical_data_still_present_on_success(monkeypatch) -> None:
+    """Same invariant as test_empty_entries_and_notes_still_present_on_success:
+    a genuinely empty additional_notes must survive strip_empty_values and
+    stay distinguishable from the fetch having failed."""
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "vital_entry": {"vitals": []}, "diagnoses": [], "medications": [],
+        "supplements": [], "lab_order": {"order_tests": []}, "notes": {},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["vitals"] == []
+    assert details["additional_notes"] == {}
+    assert "clinical_notes" not in details
+    assert "clinical_notes_unavailable" not in details
+
+
+@pytest.mark.asyncio
+async def test_failed_encounter_detail_read_sets_every_section_unavailable(monkeypatch) -> None:
+    """A failed read must never look like nothing documented — same invariant
+    as the SOAP note above, now covering this whole bundle since they share
+    one fetch. Every section gets its own <key>_unavailable flag, not one
+    generic clinical_data_unavailable, so cortex's existing per-section
+    sign checks from #35 still see the failure (CH-2105 review, veeeceee)."""
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"error": "HTTP 503: Service Unavailable"}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    for key in (
+        "vitals", "diagnoses", "medications", "supplements", "lab_orders",
+        "injections", "vaccines", "image_orders", "addendums", "handouts",
+        "follow_up",
+    ):
+        assert details[f"{key}_unavailable"] is True, key
+        assert key not in details
+    assert details["clinical_notes_unavailable"] is True
+    assert "clinical_notes" not in details
+    assert result["ready_to_sign"] is False
+    assert "COULD NOT BE READ" in result["guidance"]
+    assert "NOT READY TO SIGN" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_encounter_detail_fetch_exception_also_sets_unavailable(monkeypatch) -> None:
+    fake = _FakeAPIClient(
+        get_responses=_base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}}),
+        errors={"/encounters/e1": RuntimeError("boom")},
+    )
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["vitals_unavailable"] is True
+    assert details["clinical_notes_unavailable"] is True
+    assert "error" not in result
+
+
+@pytest.mark.asyncio
+async def test_failed_chief_complaint_fetch_keeps_the_signed_copy(monkeypatch) -> None:
+    """The signed-copy fallback (CH-1902) still applies when the shared
+    fetch fails, exactly as it did for the separate chief-complaint-only
+    read before this fetch was merged into one."""
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters"]["encounters"][0]["chief_complaints"] = "Cough x 3 days"
+    responses["/encounters/e1"] = {"error": "HTTP 503: Service Unavailable"}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["clinical_notes_unavailable"] is True
+    assert details["clinical_notes"] == "Cough x 3 days"
+    assert details["clinical_notes_source"] == "signed_copy"
+
+
+# ── medication sourcing: client-side filtering retired, server trusted ──
+#
+# Superseded by the single-call rewrite: medications/diagnoses/vitals/
+# supplements/lab_orders now all come from GET /encounters/{id}
+# (ChartsAPIHandler.fetchChartNoteDetails) instead of /patients/{id}/medications
+# filtered client-side by encounter_id. The date-matching fallback these two
+# tests originally guarded against doesn't exist to regress anymore — there
+# is no client-side filtering logic left at all. The CH-1352 evidence model
+# (a medication must carry a real encounter_id to count as belonging to this
+# encounter, never a date match) is instead enforced authoritatively
+# server-side: fetchMedicationListForPatients joins on
+# ConsultationMedicationMap.CONSULTATION_ID = encounterId, a real foreign-key
+# relationship, not a heuristic (confirmed in ChartsAPIHandler.java). So the
+# only thing left to test here is that the response's medications are passed
+# through as-is, trusting that join.
+
+
+@pytest.mark.asyncio
+async def test_medications_come_from_the_single_encounter_fetch(monkeypatch) -> None:
+    med = {"drug_name": "Sertraline", "encounter_id": "e1"}
+    fake = _FakeAPIClient(get_responses=_base_responses(
+        soap={"soap_encounter": {"entries": [], "notes": {}}},
+        medications=[med],
+    ))
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["encounter_details"]["medications"] == [med]
+    assert "/patients/p1/medications" not in fake.get_calls
+
+
+@pytest.mark.asyncio
+async def test_vitals_keep_the_visit_entry_shape_cortex_expects(monkeypatch) -> None:
+    """cortex's vitals widget (_build_vitals_list_field) reads a list of
+    visit entries, each a dict with a nested "vitals" list — not a flat
+    list of readings (CH-2105 review, veeeceee). vital_entry here is
+    singular (this one encounter), so it must come back wrapped in a
+    one-item list of that same shape, not flattened to just its readings."""
+    vital_entry = {"encounter_id": "e1", "vitals": [{"vital_type": "BP", "value": "120/80"}]}
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [], "vital_entry": vital_entry, "notes": {},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["encounter_details"]["vitals"] == [vital_entry]
+
+
+@pytest.mark.asyncio
+async def test_a_real_encounter_detail_response_passes_through_correctly(monkeypatch) -> None:
+    """Guards against test fixtures drifting from the real API shape
+    (CH-2105 review, veeeceee): earlier fixtures here used made-up keys
+    like "name"/"trade_name" for diagnoses/medications, which cortex
+    doesn't actually read. encounter_detail_sample.json is a sanitized
+    copy of a real GET /encounters/{id} response (ids replaced, every
+    field name and nesting kept) — this asserts the real diagnosis_name/
+    diagnosis_code, generic_product_name, supplement_name/
+    generic_supplement_name, and the 17 real "notes" keys all survive
+    the passthrough untouched."""
+    fixture_path = Path(__file__).parent / "fixtures" / "encounter_detail_sample.json"
+    real_response = json.loads(fixture_path.read_text())
+    real_response.pop("_provenance")
+
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = real_response
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["diagnoses"][0]["diagnosis_name"] == "Essential hypertension"
+    assert details["diagnoses"][0]["diagnosis_code"] == "I10"
+    assert details["diagnoses"][0]["diagnosis_type"] == "ICD10"
+    assert details["medications"][0]["generic_product_name"] == "Lisinopril 10mg"
+    assert details["supplements"][0]["supplement_name"] == "Encounter-Linked Supplement"
+    assert details["supplements"][0]["generic_supplement_name"] == "Encounter-Linked Supplement"
+    # Every real note field _extract_additional_notes expects to find is
+    # actually present in the real response (even though all empty here,
+    # so none end up in additional_notes).
+    real_notes = real_response["encounter"]["notes"]
+    for field in encounter_management._ADDITIONAL_NOTE_FIELDS:
+        assert field in real_notes
+    assert details.get("additional_notes", {}) == {}
+    assert "clinical_notes_unavailable" not in details
+
+
+# ── injections/vaccines/image_orders/addendums/handouts/follow_up — the
+# same single GET /encounters/{id} fetch also carries these, confirmed live
+# against the real backend. Passed through as-is, same trust as medications
+# above.
+
+
+@pytest.mark.asyncio
+async def test_review_surfaces_the_remaining_encounter_detail_categories(monkeypatch) -> None:
+    injection = {"drug_name": "Vitamin B12"}
+    vaccine = {"vaccine_name": "Influenza"}
+    image_order = {"test_name": "Chest X-ray"}
+    addendum = {"addendum_text": "Clarified dosage."}
+    handout = {"handout_name": "GAD patient education"}
+    follow_up_item = {"follow_up_notes": "Return in 4 weeks"}
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "injections": [injection],
+        "vaccines": [vaccine],
+        "image_orders": [image_order],
+        "addendums": [addendum],
+        "handouts": [handout],
+        "follow_up": [follow_up_item],
+        "notes": {},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["injections"] == [injection]
+    assert details["vaccines"] == [vaccine]
+    assert details["image_orders"] == [image_order]
+    assert details["addendums"] == [addendum]
+    assert details["handouts"] == [handout]
+    assert details["follow_up"] == [follow_up_item]
+    assert "1 injection(s)" in "\n".join(result["summary"])
+    assert "1 vaccine(s)" in "\n".join(result["summary"])
+    assert "1 imaging order(s)" in "\n".join(result["summary"])
+    assert "1 addendum(s)" in "\n".join(result["summary"])
+    assert "1 handout(s) given" in "\n".join(result["summary"])
+    assert "1 follow-up item(s)" in "\n".join(result["summary"])
+
+
+@pytest.mark.asyncio
+async def test_an_admin_category_alone_does_not_make_it_ready_to_sign(monkeypatch) -> None:
+    """CH-2105's own test case 4: an encounter with only a handout or
+    follow-up item, and no other clinical documentation, must not read as
+    ready to sign — this is the open question the ticket left for a
+    product/clinical call, resolved by keeping admin categories
+    summary-only (CH-2105 review, veeeceee / claude[bot])."""
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "handouts": [{"handout_name": "GAD patient education"}],
+        "follow_up": [{"follow_up_notes": "Return in 4 weeks"}],
+        "notes": {},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["ready_to_sign"] is False
+    assert "action='sign'" not in result["guidance"]
+    assert "minimal documentation" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_review_surfaces_the_expanded_clinical_note_fields(monkeypatch) -> None:
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "notes": {
+            "chief_complaints": "<div>Persistent worry.</div>",
+            "assessment_notes": "Meets criteria for GAD.",
+            "treatment_notes": "Psychoeducation provided.",
+            "review_of_systems": "Negative except as noted.",
+            "follow_up_appointment": "4 weeks",
+            "instructions": "Continue worry-time technique.",
+            "diets": "",
+            "life_style": None,
+            "nurse_notes": "Vitals stable.",
+            "self_notes": "Private provider note.",
+        },
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    details = result["encounter_details"]
+    assert details["clinical_notes"] == "<div>Persistent worry.</div>"
+    assert details["additional_notes"] == {
+        "assessment_notes": "Meets criteria for GAD.",
+        "treatment_notes": "Psychoeducation provided.",
+        "review_of_systems": "Negative except as noted.",
+        "follow_up_appointment": "4 weeks",
+        "instructions": "Continue worry-time technique.",
+        "nurse_notes": "Vitals stable.",
+        "self_notes": "Private provider note.",
     }
-    fake = _FakeAPIClient(get_responses=_base_responses(
-        soap={"soap_encounter": {"entries": [], "notes": {}}},
-        encounter_date="2026-09-21",
-        medications=[same_day_but_different_encounter],
-    ))
+    assert "diets" not in details["additional_notes"]
+    assert "life_style" not in details["additional_notes"]
 
-    result = await _review(monkeypatch, fake)
 
-    assert result["encounter_details"]["medications"] == []
+# ── ready_to_sign must stay a clinical-documentation guardrail — the new
+# administrative categories (injections/vaccines/image_orders/addendums/
+# handouts/follow_up) are display-only and must never flip it to True on
+# their own (caught in PR review).
 
 
 @pytest.mark.asyncio
-async def test_medications_still_match_by_real_encounter_id(monkeypatch) -> None:
-    this_encounter_med = {"drug_name": "Sertraline", "encounter_id": "e1"}
-    other_encounter_med = {"drug_name": "Ibuprofen", "encounter_id": "e2"}
+async def test_administrative_only_categories_do_not_make_it_ready_to_sign(monkeypatch) -> None:
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "handouts": [{"handout_name": "GAD patient education"}],
+        "follow_up": [{"follow_up_notes": "Return in 4 weeks"}],
+        "notes": {},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["ready_to_sign"] is False
+    assert "1 handout(s) given" in "\n".join(result["summary"])
+    assert "minimal documentation" in result["guidance"]
+    assert "action='sign'" not in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_a_lone_additional_note_does_not_make_it_ready_to_sign(monkeypatch) -> None:
+    """Regression for the CH-2105 review (veeeceee): nurse_notes, self_notes,
+    instructions and diets are additional_notes, not clinical_notes, so an
+    encounter with only one of them must not flip ready_to_sign to True —
+    "An encounter with only {"self_notes": "call pharmacy"} returns
+    ready_to_sign: True (False on main)" was the exact bug reported."""
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "notes": {"self_notes": "call pharmacy"},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["ready_to_sign"] is False
+    assert "action='sign'" not in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_clinical_categories_still_make_it_ready_to_sign(monkeypatch) -> None:
+    med = {"drug_name": "Sertraline", "encounter_id": "e1"}
     fake = _FakeAPIClient(get_responses=_base_responses(
         soap={"soap_encounter": {"entries": [], "notes": {}}},
-        medications=[this_encounter_med, other_encounter_med],
+        medications=[med],
     ))
 
     result = await _review(monkeypatch, fake)
 
-    assert result["encounter_details"]["medications"] == [this_encounter_med]
+    assert result["ready_to_sign"] is True
+    assert "action='sign'" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_failed_encounter_detail_read_does_not_prompt_adding_duplicate_documentation(monkeypatch) -> None:
+    """A failed read must not look like an empty encounter: it must neither
+    flip ready_to_sign True nor tell the caller to add vitals/diagnoses/
+    medications that may already exist but just couldn't be read."""
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"error": "HTTP 503: Service Unavailable"}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["ready_to_sign"] is False
+    assert "could not be" in result["guidance"]
+    assert "No clinical documentation found" not in result["guidance"]
+    assert "managePatientVitals" not in result["guidance"]
+    assert "managePatientDiagnoses" not in result["guidance"]
+    assert "managePatientDrugs" not in result["guidance"]
+
+
+# ── lab_orders counts tests, not orders (one lab_order can carry several
+# order_tests) — the summary line must say so, not "lab order(s)".
+
+
+@pytest.mark.asyncio
+async def test_lab_summary_line_counts_tests_not_orders(monkeypatch) -> None:
+    responses = _base_responses(soap={"soap_encounter": {"entries": [], "notes": {}}})
+    responses["/encounters/e1"] = {"encounter": {
+        "medications": [],
+        "lab_order": {"order_tests": [
+            {"lab_name": "CBC"}, {"lab_name": "TSH"}, {"lab_name": "A1C"},
+        ]},
+        "notes": {},
+    }}
+    fake = _FakeAPIClient(get_responses=responses)
+
+    result = await _review(monkeypatch, fake)
+
+    assert result["encounter_details"]["lab_orders"] == [
+        {"lab_name": "CBC"}, {"lab_name": "TSH"}, {"lab_name": "A1C"},
+    ]
+    assert "3 lab test(s) ordered" in "\n".join(result["summary"])

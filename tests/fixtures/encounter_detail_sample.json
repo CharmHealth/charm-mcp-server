@@ -1,0 +1,136 @@
+{
+  "_provenance": "Captured live against a CharmHealth dev sandbox (GET /encounters/{id}), 2026-12-12, for CH-2105. All ids are replaced with placeholders; every field name and nesting is real — not invented. Confirms the real keys differ from early made-up test fixtures: diagnoses use diagnosis_name/diagnosis_code/diagnosis_type (not \"name\"), medications use generic_product_name/trade_name (not \"trade_name\" alone, which is a real field but was empty here), supplements use supplement_name/generic_supplement_name, and notes has exactly these 17 real keys.",
+  "code": "0",
+  "message": "success",
+  "encounter": {
+    "encounter_id": "9990000000000101",
+    "facility_id": "9990000000000001",
+    "chart_type": "SOAP",
+    "patient_id": "9990000000000201",
+    "provider_id": "9990000000000002",
+    "encounter_mode": "In Person",
+    "encounter_date": "2026-12-12 00:00:00",
+    "start_time_utc": 1797069600000,
+    "is_signed": "false",
+    "is_html_content": "",
+    "is_allowed_to_sign_encounter": "true",
+    "is_allowed_to_view_self_notes": "true",
+    "is_charm_ai_scribe_used": "false",
+    "created_by": 9990000000000002,
+    "approved_time": "",
+    "time_of_creation": 1797056384269,
+    "is_billing_needed": "true",
+    "rcm_push_status": "",
+    "approved_by": "",
+    "cosigner": "",
+    "session_duration": "",
+    "video_session_duration": "",
+    "visit_type": "",
+    "on_call_id": "",
+    "notes": {
+      "chief_complaints": "",
+      "symptoms": "",
+      "history_of_present_illness": "",
+      "past_medical_history": "",
+      "family_and_social_history": "",
+      "family_history": "",
+      "social_history": "",
+      "review_of_systems": "",
+      "nurse_notes": "",
+      "physical_examination": "",
+      "assessment_notes": "",
+      "self_notes": "",
+      "diets": "",
+      "life_style": "",
+      "treatment_notes": "",
+      "instructions": "",
+      "follow_up_appointment": ""
+    },
+    "vital_entry": {
+      "vital_entry_id": "",
+      "vitals": []
+    },
+    "annoted_images": [],
+    "diagnoses": [
+      {
+        "patient_diagnosis_id": "9990000000000301",
+        "diagnosis_id": "9990000000000302",
+        "start_date": "2026-12-12",
+        "end_date": "",
+        "status": "Active",
+        "diagnosis_name": "Essential hypertension",
+        "diagnosis_code": "I10",
+        "diagnosis_type": "ICD10",
+        "notes": ""
+      }
+    ],
+    "medications": [
+      {
+        "patient_medication_id": "9990000000000401",
+        "generic_product_name": "Lisinopril 10mg",
+        "drug_details_id": "9990000000000402",
+        "trade_name": "",
+        "directions": "Take 1 tablet by mouth once daily",
+        "is_directions_edited": "false",
+        "dispense": "30",
+        "dispense_unit": "",
+        "refill": "0",
+        "manufacturing_type": "Manufactured",
+        "substitute_generic": "true",
+        "additional_notes": "",
+        "dosage_period": "",
+        "dosage_period_type": "",
+        "transmit_status": "",
+        "sign_status": "0"
+      }
+    ],
+    "supplements": [
+      {
+        "patient_supplement_id": "9990000000000501",
+        "supplement_details_id": "9990000000000502",
+        "supplement_name": "Encounter-Linked Supplement",
+        "strength": "",
+        "dosage_form": "",
+        "generic_supplement_name": "Encounter-Linked Supplement",
+        "supplement_type": "Manufactured",
+        "preparation": "",
+        "manufacturer": "",
+        "route": "",
+        "date_of_entry": "2026-12-12",
+        "status": "true",
+        "manufacturer_id": "",
+        "start_date": "2026-12-12",
+        "end_date": "",
+        "dosage": "1",
+        "dosage_unit": "",
+        "frequency": "",
+        "intake_type": "",
+        "duration_in_days": "",
+        "refills": "",
+        "weaning_schedule": "",
+        "encounter_id": "9990000000000101",
+        "comments": ""
+      }
+    ],
+    "lab_order": {
+      "order_id": "",
+      "patient_id": "",
+      "order_date": "",
+      "encounter_id": "",
+      "notes_to_lab": "",
+      "intra_office_notes": "",
+      "order_tests": []
+    },
+    "image_orders": [],
+    "injections": [],
+    "vaccines": [],
+    "handouts": [],
+    "addendums": [],
+    "review_members": [
+      {
+        "member_id": ""
+      }
+    ],
+    "follow_up": []
+  }
+}
