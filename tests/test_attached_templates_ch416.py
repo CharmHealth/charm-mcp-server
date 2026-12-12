@@ -179,22 +179,25 @@ async def test_soap_fetch_failure_does_not_break_review(monkeypatch) -> None:
 
 class _UpdateFakeClient:
     def __init__(self, templates=None, soap_error=None, attach_responses=None,
-                 save_response=None, chart_type=None, encounters_pages=None,
-                 is_approved="false"):
+                 save_response=None, chart_type=None, is_signed="false",
+                 is_html_content=None, patient_id="p1", encounter_read_error=None,
+                 response_encounter_id="e1"):
         self._templates = templates
         self._soap_error = soap_error
         self._attach = attach_responses or {}
         self._save = save_response if save_response is not None else {"code": "0"}
-        # None means "/encounters" isn't mocked at all (returns {}), which is
-        # how chart_type comes back unknown and the update action defaults to
-        # SOAP — the pre-existing behavior every other test here relies on.
+        # None means GET /encounters/{id} comes back without an "encounter"
+        # key, which is how chart_type comes back unknown and the update
+        # action defaults to SOAP — the pre-existing behavior every other
+        # test here relies on.
         self._chart_type = chart_type
-        self._is_approved = is_approved
-        # 1-indexed list of page responses, for tests simulating a target
-        # encounter that isn't on the first page of GET /encounters.
-        self._encounters_pages = encounters_pages
+        self._is_signed = is_signed
+        self._is_html_content = is_html_content
+        self._patient_id = patient_id
+        self._encounter_read_error = encounter_read_error
+        self._response_encounter_id = response_encounter_id
         self.posts: list[tuple[str, dict]] = []
-        self.encounters_get_calls: list[dict] = []
+        self.encounter_get_calls = 0
 
     async def __aenter__(self):
         return self
@@ -209,19 +212,21 @@ class _UpdateFakeClient:
             if self._templates is None:
                 return {"error": "HTTP 503: Service Unavailable"}
             return {"soap_encounter": {"templates": self._templates}}
-        if endpoint == "/encounters":
-            self.encounters_get_calls.append(params or {})
-            if self._encounters_pages is not None:
-                page = (params or {}).get("page", 1)
-                idx = page - 1
-                if 0 <= idx < len(self._encounters_pages):
-                    return self._encounters_pages[idx]
-                return {"encounters": []}
-            if self._chart_type is not None:
-                return {"encounters": [{
-                    "encounter_id": "e1", "chart_type": self._chart_type,
-                    "is_approved": self._is_approved,
-                }]}
+        if endpoint == "/encounters/e1":
+            self.encounter_get_calls += 1
+            if self._encounter_read_error:
+                raise self._encounter_read_error
+            if self._chart_type is None:
+                return {}
+            encounter = {
+                "encounter_id": self._response_encounter_id,
+                "chart_type": self._chart_type,
+                "patient_id": self._patient_id,
+                "is_signed": self._is_signed,
+            }
+            if self._is_html_content is not None:
+                encounter["is_html_content"] = self._is_html_content
+            return {"encounter": encounter}
         return {}
 
     async def post(self, endpoint, data=None, params=None):
@@ -459,7 +464,6 @@ async def test_non_soap_chart_routes_to_the_patient_save_endpoint(monkeypatch) -
         follow_up_appointment="2 weeks",
         review_of_systems="negative",
         condition_related_to="work",
-        psychotherapy_notes="n/a",
         life_style="sedentary",
         instructions="rest",
     )
@@ -476,9 +480,9 @@ async def test_non_soap_chart_routes_to_the_patient_save_endpoint(monkeypatch) -
         "followup_notes": "2 weeks",
         "review_of_systems": "negative",
         "condition_related_to": "work",
-        "psychotherapy_notes": "n/a",
         "lifestyle": "sedentary",
         "patient_notes": "rest",
+        "is_html": "No",
     }]
     assert result["updated"] is True
 
@@ -536,34 +540,57 @@ async def test_non_soap_only_fields_rejected_on_soap_chart(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_chart_type_lookup_pages_past_the_first_page(monkeypatch) -> None:
-    """GET /encounters is paginated (see action="list"). A target encounter
-    that isn't on the first page must not be treated as "confirmed SOAP" —
-    the lookup has to page through until it's found."""
-    fake = _UpdateFakeClient(encounters_pages=[
-        {"encounters": [{"encounter_id": "other", "chart_type": "SOAP"}],
-         "page_context": {"has_more_page": "true"}},
-        {"encounters": [{"encounter_id": "e1", "chart_type": "Brief"}],
-         "page_context": {"has_more_page": "false"}},
-    ])
-
-    result = await _update(monkeypatch, fake, symptoms="fatigue")
-
-    assert len(fake.encounters_get_calls) == 2
-    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue"}]
-    assert result["updated"] is True
-
-
-@pytest.mark.asyncio
 async def test_unconfirmed_chart_type_rejects_new_note_fields(monkeypatch) -> None:
-    """If the chart_type lookup never finds the encounter (read failed, or it
-    ran out of pages), a new note-section field can't be routed or validated
-    safely — it must error out rather than silently guess SOAP and risk
-    writing to the wrong endpoint."""
-    fake = _UpdateFakeClient()  # "/encounters" returns {}: no match, ever
+    """If GET /encounters/{id} never confirms the encounter (read failed, or
+    it belongs to a different patient_id), a new note-section field can't be
+    routed or validated safely — it must error out rather than silently
+    guess SOAP and risk writing to the wrong endpoint."""
+    fake = _UpdateFakeClient()  # "/encounters/e1" returns {}: no match, ever
 
     with pytest.raises(ToolError) as exc_info:
         await _update(monkeypatch, fake, physical_examination="clear")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "chart_type" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_encounter_read_exception_is_treated_as_unconfirmed(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief", encounter_read_error=RuntimeError("boom"))
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "chart_type" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_encounter_belonging_to_a_different_patient_is_treated_as_unconfirmed(monkeypatch) -> None:
+    """GET /encounters/{id} isn't filtered by patient_id — it has to be
+    checked here, or a caller could end up routing a write using another
+    patient's encounter."""
+    fake = _UpdateFakeClient(chart_type="Brief", patient_id="someone-else")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "chart_type" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_encounter_id_mismatch_in_response_is_treated_as_unconfirmed(monkeypatch) -> None:
+    """Likewise if the response's own encounter_id doesn't match the one
+    requested — don't adopt another encounter's chart_type/is_signed/
+    is_html_content for this write."""
+    fake = _UpdateFakeClient(chart_type="Brief", response_encounter_id="other")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
 
     body = json.loads(str(exc_info.value))
     assert fake.posts == []
@@ -586,11 +613,11 @@ async def test_unconfirmed_chart_type_still_allows_legacy_fields(monkeypatch) ->
 
 @pytest.mark.asyncio
 async def test_unconfirmed_chart_type_points_to_list_instead_of_a_bare_retry(monkeypatch) -> None:
-    """A bare "retry" is bad advice here: the lookup already paged through
-    every page without finding encounter_id, so the usual cause is that it
-    doesn't belong to patient_id, and an identical retry gets the same
-    answer. Point the caller at action='list' instead."""
-    fake = _UpdateFakeClient()  # "/encounters" returns {}: no match, ever
+    """A bare "retry" is bad advice here: the usual cause is that
+    encounter_id doesn't belong to patient_id, or the read failed, and an
+    identical retry gets the same answer. Point the caller at action='list'
+    instead."""
+    fake = _UpdateFakeClient()  # "/encounters/e1" returns {}: no match, ever
 
     with pytest.raises(ToolError) as exc_info:
         await _update(monkeypatch, fake, physical_examination="clear")
@@ -604,14 +631,14 @@ async def test_unconfirmed_chart_type_points_to_list_instead_of_a_bare_retry(mon
 # Both EHR save endpoints reject every field in this list once the encounter
 # is signed (ChartsAPIHandler.saveSOAPNotes, ChartsBeanImpl.
 # addOrUpdateEncounterNotes), and attaching templates to an encounter whose
-# note save is then rejected just leaves orphaned templates. is_approved
-# comes from the same list row the chart_type lookup already reads, so the
-# check costs no extra call.
+# note save is then rejected just leaves orphaned templates. is_signed comes
+# from the same GET /encounters/{id} read the chart_type lookup already
+# does, so the check costs no extra call.
 
 
 @pytest.mark.asyncio
 async def test_signed_encounter_rejects_the_update_before_attaching_anything(monkeypatch) -> None:
-    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP", is_approved="true")
+    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP", is_signed="true")
 
     with pytest.raises(ToolError) as exc_info:
         await _update(monkeypatch, fake, template_ids="tB", physical_examination="clear")
@@ -624,7 +651,7 @@ async def test_signed_encounter_rejects_the_update_before_attaching_anything(mon
 
 @pytest.mark.asyncio
 async def test_signed_encounter_blocks_a_non_soap_note_update_too(monkeypatch) -> None:
-    fake = _UpdateFakeClient(chart_type="Brief", is_approved="true")
+    fake = _UpdateFakeClient(chart_type="Brief", is_signed="true")
 
     with pytest.raises(ToolError) as exc_info:
         await _update(monkeypatch, fake, symptoms="fatigue")
@@ -636,12 +663,27 @@ async def test_signed_encounter_blocks_a_non_soap_note_update_too(monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_unsigned_encounter_is_not_blocked(monkeypatch) -> None:
-    """is_approved="false" (the default) must not trip the new check."""
-    fake = _UpdateFakeClient(chart_type="SOAP", is_approved="false")
+    """is_signed="false" (the default) must not trip the new check."""
+    fake = _UpdateFakeClient(chart_type="SOAP", is_signed="false")
 
     result = await _update(monkeypatch, fake, physical_examination="clear")
 
     assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_is_signed_yes_also_blocks_the_update(monkeypatch) -> None:
+    """is_signed has no explicit type="boolean" in EntityXMLFormat.xml
+    (unlike the list endpoint's is_approved), so its live wire encoding
+    isn't verified — "Yes" must be read as signed too, not just "true"."""
+    fake = _UpdateFakeClient(chart_type="SOAP", is_signed="Yes")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, physical_examination="clear")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "signed" in body["error"]
 
 
 # ── manageEncounter(action="update") save-failure detail ────────────────
@@ -701,7 +743,7 @@ async def test_single_non_soap_field_sends_only_that_key(monkeypatch) -> None:
 
     result = await _update(monkeypatch, fake, symptoms="fatigue")
 
-    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue"}]
+    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue", "is_html": "No"}]
     assert result["updated"] is True
 
 
@@ -716,3 +758,141 @@ async def test_a_no_op_update_says_so_without_reading_as_failure(monkeypatch) ->
     assert result["updated"] is False
     assert "no changes were needed" in result["message"]
     assert "success" in result["message"]
+
+
+# ── manageEncounter(action="update") IS_HTML on a non-SOAP save ─────────
+#
+# addOrUpdateEncounterNotes re-sets PhysicianNotes.IS_HTML on every call
+# (ChartsBeanImpl.java 1202-1214), defaulting it to false unless the request
+# sends is_html: "Yes". GET /encounters/{id} answers is_html_content, so the
+# tool reads it first and writes the new text back in that same format
+# instead of silently flattening an HTML note to raw tags (CH-2609).
+
+
+@pytest.mark.asyncio
+async def test_html_note_is_escaped_and_sent_with_is_html_yes(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief", is_html_content="true")
+
+    result = await _update(monkeypatch, fake, symptoms="fatigue & chills\nnausea")
+
+    assert fake.non_soap_save_calls() == [{
+        "symptoms": "fatigue &amp; chills<br>nausea",
+        "is_html": "Yes",
+    }]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_plain_note_is_sent_as_is_with_is_html_no(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief", is_html_content="false")
+
+    result = await _update(monkeypatch, fake, symptoms="fatigue")
+
+    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue", "is_html": "No"}]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_missing_is_html_content_defaults_to_plain(monkeypatch) -> None:
+    """Absent only on a brand-new encounter with no note row yet — there's no
+    existing HTML content to mis-render, so this defaults to plain rather
+    than refusing the write."""
+    fake = _UpdateFakeClient(chart_type="Brief")  # is_html_content left unset
+
+    result = await _update(monkeypatch, fake, symptoms="fatigue")
+
+    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue", "is_html": "No"}]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_is_html_content_one_value_also_triggers_html_formatting(monkeypatch) -> None:
+    """is_html_content has no explicit type="boolean" either — its live wire
+    encoding isn't verified, so a "1" value must be read as HTML too, not
+    just "true"."""
+    fake = _UpdateFakeClient(chart_type="Brief", is_html_content="1")
+
+    result = await _update(monkeypatch, fake, symptoms="fatigue")
+
+    assert fake.non_soap_save_calls() == [{"symptoms": "fatigue", "is_html": "Yes"}]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_html_note_escaping_also_covers_chief_complaint(monkeypatch) -> None:
+    """chief_complaints is stored on the same PhysicianNotes row IS_HTML
+    covers, and addOrUpdateEncounterNotes rewrites IS_HTML even when
+    chief_complaints is the only field sent."""
+    fake = _UpdateFakeClient(chart_type="Brief", is_html_content="true")
+
+    result = await _update(monkeypatch, fake, chief_complaint="cough\nfever")
+
+    assert fake.non_soap_save_calls() == [{
+        "chief_complaints": "cough<br>fever",
+        "is_html": "Yes",
+    }]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
+async def test_soap_save_does_not_get_the_is_html_treatment(monkeypatch) -> None:
+    """IS_HTML handling is scoped to the non-SOAP save (ChartsBeanImpl);
+    saveSOAPNotes's own pre-existing IS_HTML reset is a separate, untouched
+    issue."""
+    fake = _UpdateFakeClient(templates=[AUTO], chart_type="SOAP", is_html_content="true")
+
+    result = await _update(monkeypatch, fake, assessment_notes="stable")
+
+    assert fake.save_calls() == [{"assessment_notes": "stable"}]
+    assert result["updated"] is True
+
+
+# ── manageEncounter(action="update") on a QuickRx chart ──────────────────
+#
+# QuickRx is a documented chart type this tool doesn't handle yet —
+# EncounterAction.java auto-approves a QuickRx encounter and clears its
+# CHART_NOTES_TYPE back to null right after creation.
+
+
+@pytest.mark.asyncio
+async def test_quickrx_chart_is_refused(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="QuickRx")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "QuickRx" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_quickrx_chart_type_match_is_case_insensitive(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="quickrx")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, chief_complaint="cough")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "QuickRx" in body["error"]
+
+
+# ── manageEncounter(action="update") psychotherapy_notes ─────────────────
+#
+# The save replaces the whole stored note, and no API route reads it back
+# first (PsychotherapyNotes isn't part of the encounter read), so this tool
+# refuses it outright rather than attempting it blind.
+
+
+@pytest.mark.asyncio
+async def test_psychotherapy_notes_is_refused_without_any_api_call(monkeypatch) -> None:
+    fake = _UpdateFakeClient(chart_type="Brief")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, psychotherapy_notes="n/a")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.encounter_get_calls == 0
+    assert fake.posts == []
+    assert "psychotherapy_notes" in body["error"]
