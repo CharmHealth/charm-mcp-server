@@ -2,17 +2,105 @@ from fastmcp import FastMCP, Context
 from common.auth import resolve_auth
 from common.app_views import app_result
 from typing import Optional, Dict, Any, Literal, List
-from datetime import date
+from datetime import date, timedelta
 import logging
+import re
 
 from api import CharmHealthAPIClient
 from common.utils import build_params_from_locals, strip_empty_values
 from common.filtering import filter_items
+from common.update_merge import log_merge, merge_update
 from telemetry import with_tool_metrics
 
 logger = logging.getLogger(__name__)
 
 task_management_mcp = FastMCP(name="CharmHealth Task Management MCP Server")
+
+
+# The EHR has no single-task read, so an update finds the task in the list.
+# For a member without the TASKS_ALL:READ privilege, the "All" view returns only
+# tasks they both own and assigned (TODOUtil.getCriteriaForTask), while they may
+# update any task they own or assigned (TODOUtil.hasTaskAccesPrivilege). The
+# three views together cover exactly the tasks they can update.
+_TASK_LOOKUP_VIEWS = ("All", "AssignedToMe", "AssignedByMe")
+_TASK_LOOKUP_PER_PAGE = 200  # the EHR's maximum page size
+_TASK_LOOKUP_MAX_PAGES = 10  # per view: up to 2,000 tasks each
+
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+_DAY_MS = 86_400_000
+
+
+def _task_due_date(value: Any) -> Optional[str]:
+    """The task's due date as YYYY-MM-DD, or None when it can't be read.
+
+    `GET /tasks` returns the due date as epoch milliseconds. The EHR stores a
+    plain date and hands it back as midnight in the EHR server's own timezone
+    (`java.sql.Date`), the same for every practice. Rounding to the nearest
+    UTC midnight gives the stored date for any server timezone from UTC-11 to
+    UTC+12. A Pacific server's midnight is 07:00 or 08:00 UTC, which rounds
+    down to the same day.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if _ISO_DATE.match(text):
+        return text[:10]
+    if text.isdigit() and 12 <= len(text) <= 14:
+        days = (int(text) + _DAY_MS // 2) // _DAY_MS
+        return (date(1970, 1, 1) + timedelta(days=days)).isoformat()
+    return None
+
+
+async def _find_task(client: CharmHealthAPIClient, task_id: str) -> Optional[Dict[str, Any]]:
+    """Find one task by id in `GET /tasks`, or None if it isn't listed."""
+    for view in _TASK_LOOKUP_VIEWS:
+        for page in range(1, _TASK_LOOKUP_MAX_PAGES + 1):
+            response = await client.get(
+                "/tasks", params={"view": view, "page": page, "per_page": _TASK_LOOKUP_PER_PAGE}
+            )
+            if not isinstance(response, dict) or response.get("error"):
+                break
+            for t in response.get("tasks") or []:
+                if isinstance(t, dict) and str(t.get("task_id")) == str(task_id):
+                    return t
+            more = str((response.get("page_context") or {}).get("has_more_page", "")).lower()
+            if more != "true":
+                break
+    return None
+
+
+def _task_carry_over(t: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a task from `GET /tasks` to the update's field names.
+
+    `TODOUtil.editTODO` writes the name, priority, status, owner and comments on
+    every update, deletes the patient link when no patient_id is sent, and drops
+    the reminders and rebuilds them from the request. It keeps the due date and
+    the task list when they aren't sent, but the due date is carried anyway:
+    the EHR only accepts reminders when a due date is in the same request.
+
+    The read returns the due date as epoch milliseconds, and the update parses
+    only YYYY-MM-DD (`java.sql.Date.valueOf`). `_task_due_date` converts it.
+    """
+    owner = t.get("owner") if isinstance(t.get("owner"), dict) else {}
+    tasklist = t.get("tasklist") if isinstance(t.get("tasklist"), dict) else {}
+    patient = t.get("patient") if isinstance(t.get("patient"), dict) else {}
+    due_date = _task_due_date(t.get("due_date"))
+    reminder_names = [
+        r.get("reminder_option") for r in (t.get("reminders") or [])
+        if isinstance(r, dict) and r.get("reminder_option")
+    ]
+    priority = t.get("priority")
+    return {
+        "task": t.get("task"),
+        "owner_id": owner.get("member_id") or t.get("owner_id"),
+        "priority": str(priority) if priority is not None else None,
+        "status": t.get("status"),
+        "comments": t.get("comments"),
+        "tasklist_id": tasklist.get("tasklist_id"),
+        "patient_id": patient.get("patient_id"),
+        "due_date": due_date,
+        "reminder_options": ",".join(reminder_names) or None,
+    }
 
 
 @task_management_mcp.tool(app=True)
@@ -62,7 +150,7 @@ async def manageTasks(
     <instructions>
     Actions:
     - "add": Create new task (requires task, owner_id (look up members using getPracticeInfo()), priority (0-Low, 1-Medium, 2-High, 3-Critical), status (Pending, In-progress, Completed), comments, due_date, reminder_options, tasklist. optional: patient_id if task is related to a patient)
-    - "update": Modify existing task (requires task_id, task, owner_id, priority, status, tasklist — use manageTasks(action='list') first to get current values, then pass all required fields with your changes)
+    - "update": Modify existing task (requires task_id + only the fields to change). Fields you don't pass keep their current values, including the patient link, comments and reminders. Passing comments="" clears the comments; no other field can be cleared through this tool.
     - "list": Show tasks with filtering (supports view/date range/pagination plus client-side filters)
     - "change_status": Change the status of a task (requires task_id (use manageTasks(action='list') to get task_id) + new_status (Pending, In-progress, Completed))
 
@@ -123,39 +211,77 @@ async def manageTasks(
                     return strip_empty_values(await client.post("/tasks", data=task_data))
 
                 case "update":
-                    missing = [k for k, v in {
-                        "task_id": task_id,
-                        "task": task,
-                        "owner_id": owner_id,
-                        "priority": priority,
-                        "status": status,
-                        "tasklist": tasklist,
-                    }.items() if not v]
-                    if missing:
+                    if not task_id:
                         return {
-                            "error": f"Missing required fields for update: {', '.join(missing)}",
-                            "guidance": "Use manageTasks(action='list') first to retrieve the current task values, then pass all required fields: task_id, task, owner_id, priority, status, tasklist."
+                            "error": "task_id is required for update",
+                            "guidance": "Use manageTasks(action='list') to find the task_id.",
                         }
 
-                    update_data = {
-                        "task": task,
-                        "owner_id": owner_id,
-                        "priority": priority,
-                        "status": status,
-                        "tasklist": tasklist,
+                    # The EHR replaces the whole task on update: comments left
+                    # out become empty, a missing patient_id unlinks the
+                    # patient, and reminders are dropped and rebuilt from the
+                    # request (CH-2274). There is no single-task read, so find
+                    # the task in the list and carry its fields over.
+                    current_task = await _find_task(client, task_id)
+                    if current_task is None:
+                        return {
+                            "error": f"Task {task_id} not found among the tasks you can update; nothing was changed.",
+                            "guidance": "Use manageTasks(action='list') to verify the task_id.",
+                        }
+
+                    carried_fields = _task_carry_over(current_task)
+                    if tasklist:
+                        # The EHR prefers tasklist_id over a list name, so a
+                        # carried id would override the caller's new list.
+                        carried_fields.pop("tasklist_id", None)
+                    changes = {
+                        "task": task or None,
+                        "owner_id": owner_id or None,
+                        "priority": priority or None,
+                        "status": status or None,
+                        "tasklist": tasklist or None,
+                        # An explicit empty string still clears comments, as
+                        # it did before this change.
+                        "comments": comments,
+                        "due_date": due_date.isoformat() if due_date else None,
+                        "reminder_options": reminder_options or None,
+                        "patient_id": patient_id or None,
                     }
-                    if comments is not None:
-                        update_data["comments"] = comments
-                    if due_date:
-                        update_data["due_date"] = due_date.isoformat()
-                    if reminder_options:
-                        update_data["reminder_options"] = reminder_options
-                    if patient_id:
-                        update_data["patient_id"] = patient_id
+                    update_data, carried = merge_update(carried_fields, changes)
+
+                    guidance_notes = []
+                    if "reminder_options" in update_data and "due_date" not in update_data:
+                        # The EHR refuses reminders without a due date in the
+                        # same request. This happens when the task has no due
+                        # date, or its due date came back in a form
+                        # `_task_due_date` doesn't read.
+                        if changes["reminder_options"] is not None:
+                            return {
+                                "error": "reminder_options needs a due_date, and the task's current due date couldn't be read; nothing was changed.",
+                                "guidance": "Pass due_date (YYYY-MM-DD) together with reminder_options.",
+                            }
+                        update_data.pop("reminder_options")
+                        carried.remove("reminder_options")
+                        guidance_notes.append(
+                            "The task's reminders were removed: its due date couldn't be read back, "
+                            "and the EHR only keeps reminders when the update sends a due date. "
+                            "Pass due_date and reminder_options to restore them."
+                        )
+
+                    missing = [k for k in ("task", "owner_id", "priority", "status") if not update_data.get(k)]
+                    if missing:
+                        return {
+                            "error": f"Task {task_id} has no current value for {', '.join(missing)}, and the call didn't pass one; nothing was changed.",
+                            "guidance": f"Pass {', '.join(missing)} explicitly.",
+                        }
+
+                    log_merge(logger, "manageTasks", task_id, changes, carried)
 
                     response = strip_empty_values(await client.put(f"/tasks/{task_id}", data=update_data))
                     if (response.get("output_string") or {}).get("message", "").startswith("Success"):
-                        response["guidance"] = f"Task {task_id} updated successfully."
+                        response["guidance"] = " ".join([f"Task {task_id} updated successfully.", *guidance_notes])
+                    elif guidance_notes:
+                        response["guidance"] = " ".join(guidance_notes)
                     return response
 
                 case "list":
