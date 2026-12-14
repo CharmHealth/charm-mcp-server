@@ -379,12 +379,22 @@ async def test_add_procedure_invoice_already_generated_error_is_explained(monkey
 
 # ── manageEncounterProcedures: update ──────────────────────────────────────
 
+# The procedure as the encounter's procedure list returns it. Update reads this
+# first and carries over whatever the caller didn't send (CH-2274).
+_CURRENT_PROCEDURE = {"procedures": [{
+    "consultation_cpt_map_id": "cpt1", "code_id": "c9", "item_charge": "150.00",
+    "item_quantity": "2.0", "place_of_service": "22", "related_diagnosis_ids": ["dx1"],
+}]}
+
 
 @pytest.mark.asyncio
 async def test_update_procedure_includes_consultation_cpt_map_id_in_body(monkeypatch) -> None:
-    fake = _FakeAPIClient(post_responses={
-        "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
-    })
+    fake = _FakeAPIClient(
+        get_responses={"/patients/p1/encounters/e1/procedures": _CURRENT_PROCEDURE},
+        post_responses={
+            "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
+        },
+    )
     _patch_client(monkeypatch, billing, fake)
 
     await billing.manageEncounterProcedures(
@@ -405,9 +415,12 @@ async def test_update_procedure_does_not_overwrite_unspecified_fields(monkeypatc
     to change item_charge silently reset quantity and place of service on the
     real bill too — both are claim-adjudication-relevant fields (PR #22 review,
     critical finding)."""
-    fake = _FakeAPIClient(post_responses={
-        "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
-    })
+    fake = _FakeAPIClient(
+        get_responses={"/patients/p1/encounters/e1/procedures": _CURRENT_PROCEDURE},
+        post_responses={
+            "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
+        },
+    )
     _patch_client(monkeypatch, billing, fake)
 
     await billing.manageEncounterProcedures(
@@ -417,8 +430,10 @@ async def test_update_procedure_does_not_overwrite_unspecified_fields(monkeypatc
 
     _, sent_data = fake.post_calls[0]
     procedure_item = sent_data["procedures"][0]
-    assert "item_quantity" not in procedure_item
-    assert "place_of_service" not in procedure_item
+    # The EHR rewrites the whole procedure on update (CH-2274), so the stored
+    # values are sent back, not the add-time defaults (1 / "11").
+    assert procedure_item["item_quantity"] == "2.0"
+    assert procedure_item["place_of_service"] == "22"
 
 
 @pytest.mark.asyncio
@@ -426,9 +441,12 @@ async def test_update_procedure_applies_explicitly_supplied_fields(monkeypatch) 
     """When the caller does supply item_quantity/place_of_service on an update,
     those values must still go through — the fix only skips fields the caller
     left unset, it doesn't drop them entirely."""
-    fake = _FakeAPIClient(post_responses={
-        "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
-    })
+    fake = _FakeAPIClient(
+        get_responses={"/patients/p1/encounters/e1/procedures": _CURRENT_PROCEDURE},
+        post_responses={
+            "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
+        },
+    )
     _patch_client(monkeypatch, billing, fake)
 
     await billing.manageEncounterProcedures(
@@ -495,9 +513,12 @@ async def test_delete_procedure_missing_map_id_returns_clean_error(monkeypatch) 
 async def test_update_response_includes_top_level_consultation_cpt_map_id(monkeypatch) -> None:
     """On update the id is already known from the caller's own argument, so
     there's no response-shape ambiguity to resolve."""
-    fake = _FakeAPIClient(post_responses={
-        "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
-    })
+    fake = _FakeAPIClient(
+        get_responses={"/patients/p1/encounters/e1/procedures": _CURRENT_PROCEDURE},
+        post_responses={
+            "/patients/p1/encounters/e1/procedures": {"procedures": [{"consultation_cpt_map_id": "cpt1"}]},
+        },
+    )
     _patch_client(monkeypatch, billing, fake)
 
     result = await billing.manageEncounterProcedures(

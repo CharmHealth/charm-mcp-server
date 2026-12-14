@@ -4,6 +4,7 @@ from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import date, timedelta
 from api import CharmHealthAPIClient
 from common.utils import strip_empty_values
+from common.update_merge import log_merge, merge_update
 import json
 import logging
 from telemetry import telemetry, with_tool_metrics
@@ -270,6 +271,64 @@ async def managePatientBilling(
 _VALID_PLACE_OF_SERVICE = {str(n).zfill(2) for n in range(1, 63)} | {"65", "71", "72", "81", "99"}
 
 
+def _parse_diagnosis_ids(text: str) -> List[str]:
+    """Diagnosis ids from a JSON array string or a comma-separated string.
+
+    Used for the caller's `related_diagnosis_ids` and for the same field in
+    the procedures read, so a comma-separated value from either isn't lost.
+    A Python-repr list ("['d1', 'd2']") isn't valid JSON because of its single
+    quotes, so the outer brackets and quote characters are stripped before the
+    comma-split. Otherwise it would turn into mangled entries like "['d1'"
+    (PR #22 review, Vibhu, 2026-10-06).
+    """
+    try:
+        decoded = json.loads(text)
+    except json.JSONDecodeError:
+        decoded = None
+    if isinstance(decoded, list):
+        return decoded
+    stripped = text.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        stripped = stripped[1:-1]
+    return [d.strip().strip("'\"") for d in stripped.split(",") if d.strip().strip("'\"")]
+
+
+def _procedure_carry_over(p: Dict[str, Any]) -> Dict[str, Any]:
+    """Map a procedure from the encounter's procedure list to the update's fields.
+
+    `InvoicesAPIUtil.addOrUpdateCPTRows` rewrites the whole procedure on update
+    (CH-2274). It fails without the code, charge or quantity. It sets the
+    modifiers, place of service and claim comments to empty when they aren't
+    sent, and deletes every linked diagnosis before adding back the ones sent.
+    So all of those are carried over, plus the flag that keeps the diagnoses'
+    order.
+
+    The date of service can't be carried: the list doesn't return it, and an
+    update without `cpt_date` resets it to the encounter's date.
+    """
+    def text(key: str) -> Optional[str]:
+        v = p.get(key)
+        return str(v) if v is not None and str(v).strip() else None
+
+    dx_ids = p.get("related_diagnosis_ids")
+    dx_ids = _parse_diagnosis_ids(dx_ids) if isinstance(dx_ids, str) else dx_ids
+    dx_ids = [str(d) for d in dx_ids if str(d).strip()] if isinstance(dx_ids, list) else []
+
+    return {
+        "code_id": text("code_id"),
+        "item_charge": text("item_charge"),
+        "item_quantity": text("item_quantity"),
+        "modifier_1": text("modifier_1"),
+        "modifier_2": text("modifier_2"),
+        "modifier_3": text("modifier_3"),
+        "modifier_4": text("modifier_4"),
+        "place_of_service": text("place_of_service"),
+        "claim_comments": text("claim_comments"),
+        "related_diagnosis_ids": dx_ids or None,
+        "is_cpt_level_dx_ordering_available": True if str(p.get("is_cpt_level_dx_ordering_available")).strip().casefold() in {"true", "1"} else None,
+    }
+
+
 @billing_mcp.tool
 @with_tool_metrics()
 async def manageEncounterProcedures(
@@ -314,8 +373,10 @@ async def manageEncounterProcedures(
       is optional.
     - "update": Modify an already-attached procedure (requires patient_id, encounter_id,
       consultation_cpt_map_id — the ID returned by "list"/"add" — plus whichever fields are
-      changing). Only the fields you pass are changed; item_quantity and place_of_service
-      are left as-is on the existing procedure unless you explicitly supply new values.
+      changing). The tool reads the procedure first, so fields you don't pass keep their
+      current values, including modifiers, place of service, claim comments and linked
+      diagnoses. A field can't be cleared through this tool. The date of service is the
+      one exception: the EHR resets it to the encounter's date on every update.
     - "delete": Remove a procedure from the encounter (requires patient_id, encounter_id,
       consultation_cpt_map_id).
 
@@ -393,25 +454,7 @@ async def manageEncounterProcedures(
                     # the protocol layer before this code ever runs — same pitfall
                     # as create_template's `questions` (see CLAUDE.md).
                     if isinstance(related_diagnosis_ids, str):
-                        try:
-                            decoded = json.loads(related_diagnosis_ids)
-                        except json.JSONDecodeError:
-                            decoded = None
-                        if isinstance(decoded, list):
-                            related_diagnosis_ids = decoded
-                        else:
-                            # Tolerate a Python-repr list ("['d1', 'd2']") that isn't
-                            # valid JSON because of its single quotes — strip the outer
-                            # brackets and any quote characters before the plain
-                            # comma-split, so this doesn't degrade into mangled entries
-                            # like "['d1'" (PR #22 review, Vibhu, 2026-10-06).
-                            stripped = related_diagnosis_ids.strip()
-                            if stripped.startswith("[") and stripped.endswith("]"):
-                                stripped = stripped[1:-1]
-                            related_diagnosis_ids = [
-                                d.strip().strip("'\"") for d in stripped.split(",")
-                                if d.strip().strip("'\"")
-                            ]
+                        related_diagnosis_ids = _parse_diagnosis_ids(related_diagnosis_ids)
                     elif related_diagnosis_ids is not None and not isinstance(related_diagnosis_ids, list):
                         return {
                             "error": "related_diagnosis_ids must be a comma-separated string or an array of diagnosis IDs",
@@ -452,6 +495,35 @@ async def manageEncounterProcedures(
                         procedure_item["consultation_cpt_map_id"] = consultation_cpt_map_id
                     if skip_invoice_check:
                         procedure_item["skip_invoice_check"] = True
+
+                    if action == "update":
+                        # The EHR rewrites the whole procedure on update (CH-2274).
+                        # Find it on the encounter and carry over what the
+                        # caller didn't send.
+                        current_resp = await client.get(f"/patients/{patient_id}/encounters/{encounter_id}/procedures")
+                        current_proc = None
+                        if isinstance(current_resp, dict) and not current_resp.get("error"):
+                            current_proc = next(
+                                (
+                                    p for p in current_resp.get("procedures") or []
+                                    if isinstance(p, dict) and str(p.get("consultation_cpt_map_id")) == str(consultation_cpt_map_id)
+                                ),
+                                None,
+                            )
+                        if current_proc is None:
+                            return {
+                                "error": f"Procedure {consultation_cpt_map_id} not found on encounter {encounter_id}; nothing was changed.",
+                                "guidance": "Use action='list' to find the consultation_cpt_map_id of the procedure to update.",
+                            }
+                        caller_item = procedure_item
+                        procedure_item, carried = merge_update(_procedure_carry_over(current_proc), caller_item)
+                        missing = [k for k in ("code_id", "item_charge", "item_quantity") if procedure_item.get(k) is None]
+                        if missing:
+                            return {
+                                "error": f"Procedure {consultation_cpt_map_id} has no current value for {', '.join(missing)}, and the call didn't pass one; nothing was changed.",
+                                "guidance": f"Pass {', '.join(missing)} explicitly.",
+                            }
+                        log_merge(logger, "manageEncounterProcedures", consultation_cpt_map_id, caller_item, carried)
 
                     # POST body is a batch envelope — {"procedures": [...]} — even for a
                     # single procedure. Confirmed against InvoicesAPIUtil.addOrUpdateCPTsForEncounter,
