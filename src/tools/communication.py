@@ -479,6 +479,27 @@ async def _get_thread(
             "No messages on this page — SMS is only fetched on page 1 of get_thread,"
             " so this does not mean the patient has no SMS history."
         )
+    elif channel in ("all", None) and (page or 1) > 1:
+        # Default/"all" on page 2+: secure was actually re-fetched (it's the only
+        # channel that pages for real), but SMS wasn't, and WhatsApp is never
+        # included here at all (Vibhu's second review on PR #51) — zero results
+        # does not mean no history on either of those two channels.
+        results["guidance"] = (
+            "No secure messages on this page. SMS is only fetched on page 1 of"
+            " get_thread, and WhatsApp reading is disabled (thread_channel='whatsapp'"
+            " explains why) — neither being empty here means the patient has none."
+        )
+    elif channel in ("all", None):
+        # Page 1, default channel: WhatsApp is never included here (disabled —
+        # see thread_channel='whatsapp' above), so zero results across sms+secure
+        # specifically doesn't rule out WhatsApp history (Vibhu's second review on
+        # PR #51 — a WhatsApp-only patient previously got the same wording as a
+        # patient with no history at all).
+        results["guidance"] = (
+            "No SMS or secure message history found with this patient. WhatsApp is not"
+            " checked here — thread_channel='whatsapp' explains why, rather than confirming"
+            " there's none."
+        )
     else:
         results["guidance"] = "No message history found with this patient."
 

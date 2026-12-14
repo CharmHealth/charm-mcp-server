@@ -248,3 +248,92 @@ async def test_overview_truncated_does_not_open_by_calling_itself_complete(monke
 
     assert not result["guidance"].startswith("Practice overview complete")
     assert "providers section" in result["guidance"]
+
+
+# ---------------------------------------------------------------------------
+# Vibhu's second review on PR #51: the truncation guidance pointed at
+# page/per_page and providers_by_privilege, neither of which actually helps —
+# getPracticeInfo has no page/per_page parameter at all, and
+# providers_by_privilege hits the same 100-row cap. Replaced with the honest
+# "pagination isn't fully implemented for this info_type yet" wording the
+# standalone "providers" case already used.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_providers_truncated_does_not_suggest_fields_this_tool_lacks(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/members": {"members": _members(100), "page_context": {"has_more_page": True}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="providers"))
+
+    assert "page" not in result["guidance"].lower().split("warning")[1]
+    assert "providers_by_privilege" not in result["guidance"]
+    assert "isn't fully implemented" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_overview_templates_truncated_does_not_suggest_page_per_page(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(2), "page_context": {"has_more_page": False}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": [{"template_id": "t1"}], "page_context": {"has_more_page": True}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert "page/per_page" not in result["guidance"]
+    assert "isn't fully implemented" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_overview_providers_truncated_does_not_suggest_providers_by_privilege(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": _members(100), "page_context": {"has_more_page": True}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": []},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert "providers_by_privilege" not in result["guidance"]
+    assert "isn't fully implemented" in result["guidance"]
+
+
+# ---------------------------------------------------------------------------
+# Vibhu's second review on PR #51: the standalone "templates" case (not just
+# the overview aggregation) sent per_page=100 but never read page_context —
+# so it never set list_truncated at all.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_templates_truncated_sets_the_flag_and_warns(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/templates": {"templates": [{"template_id": "t1"}], "page_context": {"has_more_page": True}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="templates"))
+
+    assert result["list_truncated"] is True
+    assert "WARNING" in result["guidance"]
+    assert "more templates exist" in result["guidance"]
+    assert "isn't fully implemented" in result["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_templates_single_page_is_not_flagged(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/templates": {"templates": [{"template_id": "t1"}], "page_context": {"has_more_page": False}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="templates"))
+
+    assert result["list_truncated"] is False
+    assert "WARNING" not in result["guidance"]

@@ -269,17 +269,11 @@ def appointment_list_view(data: Dict[str, Any]):
             view = Column(gap=3, children=sections)
 
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More appointments exist"),
-                AlertDescription(
-                    content="This is not the complete schedule for the date range — some"
-                            " appointments are not shown. See this tool's guidance for how to"
-                            " see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More appointments exist",
+            "This is not the complete schedule for the date range — some"
+            " appointments are not shown. See this tool's guidance for how to"
+            " see the rest.",
         )
         children = view.children if isinstance(view, Column) else [view]
         return Column(gap=2, children=[banner, *children])
@@ -755,6 +749,24 @@ def _page_aware_empty_message(data: Dict[str, Any], item_name: str, none_message
     return none_message
 
 
+def _truncation_banner(title: str, description: str) -> Alert:
+    """The warning Alert every truncated list view prepends above its table —
+    identical Alert/AlertTitle/AlertDescription shape repeated 10x before this
+    (Vibhu's second review on PR #51), differing only in wording. Callers still
+    own the Column-wrapping (children=[banner, *view.children] vs. [banner,
+    view]), since that differs slightly by whether the underlying view returns
+    a Column or a bare DataTable.
+    """
+    return Alert(
+        variant="warning",
+        icon="circle-alert",
+        children=[
+            AlertTitle(content=title),
+            AlertDescription(content=description),
+        ],
+    )
+
+
 # ── Lists ─────────────────────────────────────────────────────────────
 #
 # Every list is the same shape — a table over one array in the response —
@@ -888,16 +900,10 @@ def medication_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "current_medications", "medications"), build,
                          _page_aware_empty_message(data, "medications", "No medications on the chart."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More medications exist"),
-                AlertDescription(
-                    content="This is not the patient's complete medication list — some medications "
-                            "are not shown. See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More medications exist",
+            "This is not the patient's complete medication list — some medications "
+            "are not shown. See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -918,16 +924,10 @@ def supplement_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "current_supplements", "supplements"), build,
                          _page_aware_empty_message(data, "supplements", "No supplements on the chart."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More supplements exist"),
-                AlertDescription(
-                    content="This is not the patient's complete supplement list — some supplements "
-                            "are not shown. See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More supplements exist",
+            "This is not the patient's complete supplement list — some supplements "
+            "are not shown. See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -963,16 +963,10 @@ def allergy_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "allergies", "patient_allergies"), build,
                          _page_aware_empty_message(data, "allergies", "No known allergies recorded."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More allergies exist"),
-                AlertDescription(
-                    content="This is not the patient's complete allergy list — some allergies are "
-                            "not shown. Do not rule out an allergy from this page alone."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More allergies exist",
+            "This is not the patient's complete allergy list — some allergies are "
+            "not shown. Do not rule out an allergy from this page alone.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -1039,16 +1033,10 @@ def lab_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "lab_results", "lab_orders"), build,
                          _page_aware_empty_message(data, "lab results", "No lab results available."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More lab results exist"),
-                AlertDescription(
-                    content="This is not the complete lab result list — some results "
-                            "are not shown. See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More lab results exist",
+            "This is not the complete lab result list — some results "
+            "are not shown. See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -1074,16 +1062,10 @@ def task_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "tasks"), build,
                          _page_aware_empty_message(data, "tasks", "No tasks."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More tasks exist"),
-                AlertDescription(
-                    content="This is not the complete task list — some tasks are not "
-                            "shown. See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More tasks exist",
+            "This is not the complete task list — some tasks are not "
+            "shown. See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -1111,16 +1093,10 @@ def recall_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "recalls", "recall"), build,
                          _page_aware_empty_message(data, "recalls", "No recalls scheduled."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More recalls exist"),
-                AlertDescription(
-                    content="This is not the patient's complete recall list — some recalls are not "
-                            "shown. See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More recalls exist",
+            "This is not the patient's complete recall list — some recalls are not "
+            "shown. See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -1145,16 +1121,10 @@ def note_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "quick_notes", "notes"), build,
                          _page_aware_empty_message(data, "notes", "No notes."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More notes exist"),
-                AlertDescription(
-                    content="This is not the patient's complete note list — some notes are not shown. "
-                            "See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More notes exist",
+            "This is not the patient's complete note list — some notes are not shown. "
+            "See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -1187,16 +1157,10 @@ def encounter_list_view(data: Dict[str, Any]) -> Column:
     view = _records_view(_items(data, "recent_encounters", "encounters"), build,
                          _page_aware_empty_message(data, "encounters", "No encounters on file."))
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More encounters exist"),
-                AlertDescription(
-                    content="This is not the complete encounter list — some encounters "
-                            "are not shown. See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More encounters exist",
+            "This is not the complete encounter list — some encounters "
+            "are not shown. See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, *view.children])
     return view
@@ -1213,16 +1177,10 @@ def facility_list_view(data: Dict[str, Any]) -> DataTable:
 def provider_list_view(data: Dict[str, Any]) -> DataTable:
     view = _list_view("provider_list", data)
     if data.get("list_truncated"):
-        banner = Alert(
-            variant="warning",
-            icon="circle-alert",
-            children=[
-                AlertTitle(content="More providers exist"),
-                AlertDescription(
-                    content="This is not the complete provider list — some providers are not "
-                            "shown. See this tool's guidance for how to see the rest."
-                ),
-            ],
+        banner = _truncation_banner(
+            "More providers exist",
+            "This is not the complete provider list — some providers are not "
+            "shown. See this tool's guidance for how to see the rest.",
         )
         return Column(gap=2, children=[banner, view])
     return view

@@ -305,3 +305,43 @@ async def test_get_thread_sms_only_omits_list_truncated_not_false(monkeypatch) -
     )
 
     assert "list_truncated" not in result
+
+
+# ---------------------------------------------------------------------------
+# Vibhu's second review on PR #51: with the default thread_channel (None/
+# "all"), a patient with only WhatsApp history got "No message history found"
+# — indistinguishable from a patient with genuinely no history at all, even
+# though WhatsApp was never checked (disabled) and, on page 2+, SMS wasn't
+# rechecked either.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_get_thread_default_channel_empty_page1_notes_whatsapp_not_checked(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/textmessages": {"messages": []},
+        "/messages/patient/p1": {"messages": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = await communication.manageMessages(action="get_thread", patient_id="p1")
+
+    assert "WhatsApp" in result["guidance"]
+    assert "not checked" in result["guidance"].lower()
+
+
+@pytest.mark.asyncio
+async def test_get_thread_default_channel_empty_page2_notes_sms_and_whatsapp_skipped(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/messages/patient/p1": {"messages": [], "page_context": {"has_more_page": "false"}},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = await communication.manageMessages(
+        action="get_thread", patient_id="p1", page=2,
+    )
+
+    endpoints_called = [c[0] for c in fake.get_calls]
+    assert "/textmessages" not in endpoints_called
+    assert "SMS" in result["guidance"]
+    assert "WhatsApp" in result["guidance"]
+    assert "page 1" in result["guidance"]

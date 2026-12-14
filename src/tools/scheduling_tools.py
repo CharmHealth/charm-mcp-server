@@ -434,8 +434,8 @@ async def manageAppointments(
 
                     if appt_count > 0:
                         guidance = (
-                            f"Showing {total_count} appointments on this page in the specified date range;"
-                            f" {filtered['filtered_count']} match the provided filters."
+                            f"Showing {appt_count} of {total_count} appointments on this page in the specified"
+                            f" date range; {filtered['filtered_count']} match the provided filters."
                             " Use action='reschedule' or action='cancel' to modify appointments."
                         )
                         if truncated:
