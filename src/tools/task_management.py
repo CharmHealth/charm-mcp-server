@@ -388,7 +388,8 @@ async def manageTasks(
 
                     if task_count > 0:
                         guidance = (
-                            f"Showing {total_count} tasks on this page; {filtered['filtered_count']} match the provided filters."
+                            f"Showing {task_count} of {total_count} tasks on this page;"
+                            f" {filtered['filtered_count']} match the provided filters."
                             " Use action='add' to create new tasks, action='update' to modify existing tasks, or action='change_status' to update task status."
                         )
                         if truncated:

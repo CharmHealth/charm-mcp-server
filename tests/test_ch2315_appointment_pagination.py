@@ -110,7 +110,7 @@ async def test_case2_single_page_is_not_flagged_and_guidance_is_unchanged(monkey
 
     assert result["list_truncated"] is False
     assert "WARNING" not in result["guidance"]
-    assert "Showing 3 appointments on this page" in result["guidance"]
+    assert "Showing 3 of 3 appointments on this page" in result["guidance"]
 
 
 @pytest.mark.asyncio
@@ -143,6 +143,9 @@ async def test_client_side_limit_truncates_even_when_api_reports_complete(monkey
     # Limit-drop, not an API page boundary: paging forward would not help.
     assert "page=" not in result["guidance"]
     assert "limit filter" in result["guidance"]
+    # Vibhu's second review on PR #51: same "Showing N" count-before-limit bug
+    # as tasks — limit=10 on a page of 13 previously said "Showing 13".
+    assert "Showing 10 of 13 appointments" in result["guidance"]
 
 
 @pytest.mark.asyncio

@@ -472,9 +472,9 @@ async def getPracticeInfo(
                             "Don't treat those as empty; retry, or request that info_type on its own."
                         )
                     if providers_truncated:
-                        result["guidance"] += " WARNING: the providers section above is truncated — more providers exist than are shown. Use info_type='providers' or 'providers_by_privilege' for that list on its own."
+                        result["guidance"] += " WARNING: the providers section above is truncated — more providers exist than are shown. The practice has more than 100 members with this privilege; pagination isn't fully implemented for this info_type yet."
                     if templates_truncated:
-                        result["guidance"] += " WARNING: the templates section above is truncated — more templates exist than are shown. Use info_type='templates' for that list on its own, with page/per_page."
+                        result["guidance"] += " WARNING: the templates section above is truncated — more templates exist than are shown. The practice has more than 100 templates; pagination isn't fully implemented for this info_type yet."
 
                 case "templates":
                     templates_response = await client.get("/templates", params={"template_filter": "all_templates", "per_page": 100})
@@ -482,7 +482,14 @@ async def getPracticeInfo(
                         return failed_read_result("templates", reason)
                     result["templates"] = templates_response.get("templates") or []
                     result["template_count"] = len(result["templates"])
-                    result["guidance"] = "Use template_id values from this list with info_type='template_details' to fetch full entry schemas. Filter by template_type (e.g. 'SOAP', 'Chief Complaints', 'Symptoms', 'Physical Examination', 'Assessment Notes', 'Diagnosis') to find relevant templates."
+                    # Same per_page=100 cap as every other templates fetch in this file —
+                    # this standalone case never read page_context either, until Vibhu's
+                    # second review on PR #51 caught it alongside the overview instance.
+                    truncated = set_list_truncated(result, templates_response, returned=result["template_count"])
+                    guidance = "Use template_id values from this list with info_type='template_details' to fetch full entry schemas. Filter by template_type (e.g. 'SOAP', 'Chief Complaints', 'Symptoms', 'Physical Examination', 'Assessment Notes', 'Diagnosis') to find relevant templates."
+                    if truncated:
+                        guidance += " WARNING: this list is truncated — more templates exist than are shown here. The practice has more than 100 templates; pagination isn't fully implemented for this info_type yet."
+                    result["guidance"] = guidance
 
                 case "template_details":
                     if not template_ids:

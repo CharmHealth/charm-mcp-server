@@ -92,7 +92,7 @@ async def test_single_page_is_not_flagged_and_guidance_is_unchanged(monkeypatch)
 
     assert result["list_truncated"] is False
     assert "WARNING" not in result["guidance"]
-    assert "Showing 3 tasks on this page" in result["guidance"]
+    assert "Showing 3 of 3 tasks on this page" in result["guidance"]
 
 
 @pytest.mark.asyncio
@@ -118,6 +118,10 @@ async def test_client_side_limit_truncates_even_when_api_reports_complete(monkey
     assert len(result["tasks"]) == 10
     assert "page=" not in result["guidance"]
     assert "limit filter" in result["guidance"]
+    # Vibhu's second review on PR #51: the "Showing N" count was taken before
+    # limit was applied — limit=10 on a page of 13 said "Showing 13 tasks" when
+    # only 10 were returned, the same count bug fixed for medications in #46.
+    assert "Showing 10 of 13 tasks" in result["guidance"]
 
 
 @pytest.mark.asyncio
