@@ -1,22 +1,26 @@
-"""manageEncounter(action="review"): a vitals entry whose encounter_id is a
-number still matches a string review id.
+"""manageEncounter(action="review"): vitals matching for CH-2537.
 
 CH-2537's original report guessed the EHR returns vitals' encounter_id as a
 number, causing a bare `==` to silently fail on every review. Vibhu checked a
-real sandbox response afterward (PR #50) and found that guess was wrong — the
-EHR sends encounter_id as a string there too, so the type mismatch was never
-the actual cause of the reported bug. CH-2537's real cause is still open (see
-the PR #50 thread): some older vitals entries have encounter_id == "" and are
-matched to an encounter by a date fallback this review doesn't have (unlike
-supplements, which does fall back to the visit date).
+real sandbox response (PR #50) and found that guess was wrong — the EHR sends
+encounter_id as a string there too, so the type mismatch was never the actual
+cause of the reported bug. The str()-comparison tests below are kept anyway as
+a cheap defensive guard, not as a fix for a confirmed bug.
 
-This test is kept anyway as a cheap defensive guard — comparing as strings
-costs nothing even though no live response has been found that needs it — not
-as a fix for a confirmed bug. #35/CH-1902's rewrite of this section
-(`_REVIEW_SECTIONS`/`_read_patient_records`) already does the same str()
-comparison for "vitals" and "diagnoses"; this covers that comparison
-directly, a case #35's own test_failed_subreads_ch1902.py doesn't exercise
-since its fixtures only ever use matching string ids on both sides.
+The real cause, confirmed against a live Copilot session: a vitals entry can
+be charted with no encounter_id key at all (not "", just absent — e.g. a
+standalone vitals check, not tied to the visit flow). The review only matched
+vitals by exact encounter_id, so that entry was invisible to every review,
+including the one for the encounter on the same date it was actually taken.
+Fixed by giving vitals the same date-fallback supplements already had: when no
+vitals match by encounter_id, fall back to entries whose entry_date falls on
+the encounter's date.
+
+Diagnoses can apparently also lack encounter_id (seen in the same live
+session), but unlike vitals/supplements there's no evidence yet of a reliable
+date field to fall back on for diagnoses specifically — from_date looks right
+when present, but the diagnosis missing encounter_id in the sample also had no
+from_date. Left as a separate, unresolved question; not fixed here.
 
 Fakes CharmHealthAPIClient — same pattern as test_review_facility_and_unlock_ch1901.py.
 """
@@ -86,6 +90,59 @@ async def test_a_numeric_encounter_id_matches_the_string_review_id(monkeypatch) 
 
 @pytest.mark.asyncio
 async def test_a_vitals_entry_for_a_different_encounter_is_excluded(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses=_review_responses(vital_entries=[
+        {"encounter_id": 2, "vital_name": "Weight", "vital_value": "150"},
+    ]))
+    _patch_client(monkeypatch, fake)
+
+    result = await encounter_management.manageEncounter(
+        action="review", patient_id="p1", encounter_id="1",
+    )
+
+    assert result["encounter_details"].get("vitals", []) == []
+
+
+@pytest.mark.asyncio
+async def test_a_vitals_entry_with_no_encounter_id_matches_by_visit_date(monkeypatch) -> None:
+    # The live shape that actually reproduces CH-2537: no "encounter_id" key
+    # at all, just entry_date — the review's encounter is on the same date.
+    fake = _FakeAPIClient(get_responses=_review_responses(vital_entries=[
+        {"vital_entry_id": "v1", "entry_date": "2026-10-30 02:50:00.0",
+         "vitals": [{"vital_name": "Weight", "vital_value": "150"}]},
+    ]))
+    _patch_client(monkeypatch, fake)
+
+    result = await encounter_management.manageEncounter(
+        action="review", patient_id="p1", encounter_id="1",
+    )
+
+    vitals = result["encounter_details"]["vitals"]
+    assert len(vitals) == 1
+    assert vitals[0]["vital_entry_id"] == "v1"
+
+
+@pytest.mark.asyncio
+async def test_a_vitals_entry_with_no_encounter_id_on_a_different_date_is_excluded(monkeypatch) -> None:
+    # Same missing-id shape, but charted on a date that isn't this encounter's
+    # — the fallback must not grab every unlinked vitals entry regardless of date.
+    fake = _FakeAPIClient(get_responses=_review_responses(vital_entries=[
+        {"vital_entry_id": "v1", "entry_date": "2025-01-01 09:00:00.0",
+         "vitals": [{"vital_name": "Weight", "vital_value": "150"}]},
+    ]))
+    _patch_client(monkeypatch, fake)
+
+    result = await encounter_management.manageEncounter(
+        action="review", patient_id="p1", encounter_id="1",
+    )
+
+    assert result["encounter_details"].get("vitals", []) == []
+
+
+@pytest.mark.asyncio
+async def test_a_vitals_entry_with_no_encounter_id_and_no_entry_date_does_not_crash(monkeypatch) -> None:
+    # Neither field present — the date-fallback must not assume entry_date
+    # exists (an earlier version of this fix did `.split()[0]` on an empty
+    # string, which raises IndexError instead of just excluding the entry).
     fake = _FakeAPIClient(get_responses=_review_responses(vital_entries=[
         {"encounter_id": 2, "vital_name": "Weight", "vital_value": "150"},
     ]))

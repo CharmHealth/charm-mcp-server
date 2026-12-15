@@ -546,10 +546,19 @@ async def manageEncounter(
                                 r for r in records
                                 if r.get("encounter_id") and str(r.get("encounter_id")) == encounter_id_str
                             ]
-                        # Supplements are often recorded without an encounter
-                        # id, so fall back to ones started on the visit date.
+                        # Supplements and vitals are both often recorded with
+                        # no encounter_id at all (confirmed live, CH-2537: a
+                        # vitals entry charted standalone carries vital_entry_id
+                        # and entry_date but no encounter_id key whatsoever) —
+                        # fall back to entries dated on the visit date rather
+                        # than silently dropping them from the review.
                         if key == "supplements" and not matched and encounter_date_str:
                             matched = [r for r in records if r.get("start_date") == encounter_date_str]
+                        if key == "vitals" and not matched and encounter_date_str:
+                            matched = [
+                                r for r in records
+                                if (str(r.get("entry_date") or "").split() or [None])[0] == encounter_date_str
+                            ]
                         encounter_details[key] = matched
 
                     # Get clinical notes. The list's chief_complaints is a copy
