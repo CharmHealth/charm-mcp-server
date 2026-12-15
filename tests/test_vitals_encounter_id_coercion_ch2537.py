@@ -1,15 +1,22 @@
 """manageEncounter(action="review"): a vitals entry whose encounter_id is a
-number still matches a string review id — CH-2537.
+number still matches a string review id.
 
-The EHR returns each vitals entry's encounter_id as a number while the
-review's encounter_id param is a str. The original CH-2537 fix (PR #50) did
-`str(v.get("encounter_id")) == str(encounter_id)` directly in a try/except
-block; that code was superseded when #35/CH-1902 rewrote this whole section
-around `_REVIEW_SECTIONS`/`_read_patient_records`, which does the same str()
-comparison for "vitals" and "diagnoses" (see the `key in ("vitals",
-"diagnoses")` branch). This test covers that comparison directly — a case
-#35's own test_failed_subreads_ch1902.py doesn't exercise, since its fixtures
-only ever use matching string ids on both sides.
+CH-2537's original report guessed the EHR returns vitals' encounter_id as a
+number, causing a bare `==` to silently fail on every review. Vibhu checked a
+real sandbox response afterward (PR #50) and found that guess was wrong — the
+EHR sends encounter_id as a string there too, so the type mismatch was never
+the actual cause of the reported bug. CH-2537's real cause is still open (see
+the PR #50 thread): some older vitals entries have encounter_id == "" and are
+matched to an encounter by a date fallback this review doesn't have (unlike
+supplements, which does fall back to the visit date).
+
+This test is kept anyway as a cheap defensive guard — comparing as strings
+costs nothing even though no live response has been found that needs it — not
+as a fix for a confirmed bug. #35/CH-1902's rewrite of this section
+(`_REVIEW_SECTIONS`/`_read_patient_records`) already does the same str()
+comparison for "vitals" and "diagnoses"; this covers that comparison
+directly, a case #35's own test_failed_subreads_ch1902.py doesn't exercise
+since its fixtures only ever use matching string ids on both sides.
 
 Fakes CharmHealthAPIClient — same pattern as test_review_facility_and_unlock_ch1901.py.
 """
@@ -61,7 +68,8 @@ def _review_responses(vital_entries):
 
 @pytest.mark.asyncio
 async def test_a_numeric_encounter_id_matches_the_string_review_id(monkeypatch) -> None:
-    # The EHR's own shape: encounter_id as a number (1), reviewed with "1" (str).
+    # A hypothetical shape, not a confirmed live one (see module docstring):
+    # encounter_id as a number (1), reviewed with "1" (str).
     fake = _FakeAPIClient(get_responses=_review_responses(vital_entries=[
         {"encounter_id": 1, "vital_name": "Height", "vital_value": "70"},
     ]))
