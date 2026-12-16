@@ -953,9 +953,14 @@ async def managePatientLabs(
                     _page_context = response.get("page_context") or {}
 
                     def _next_start_index() -> int:
-                        return int(_page_context.get("start_index", start_index or 0)) + int(
-                            _page_context.get("no_of_records", no_of_records or total_count or 1)
-                        )
+                        # .get(..., default) only falls back when the key is absent — the EHR
+                        # always sends an int today, but if it ever sent an explicit null,
+                        # .get would return that None and int(None) would crash (Vibhu, PR #47).
+                        _start = _page_context.get("start_index")
+                        _count = _page_context.get("no_of_records")
+                        start = int(_start) if _start is not None else (start_index or 0)
+                        count = int(_count) if _count is not None else (no_of_records or total_count or 1)
+                        return start + count
 
                     if result_count > 0:
                         if patient_id:
