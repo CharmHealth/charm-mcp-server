@@ -1,29 +1,12 @@
-"""manageEncounter(action="review"): a vitals entry whose encounter_id is a
-number still matches a string review id.
+"""manageEncounter(action="review") vitals matching — CH-2537.
 
-CH-2537's original report guessed the EHR returns vitals' encounter_id as a
-number, causing a bare `==` to silently fail on every review. Vibhu checked a
-real sandbox response (PR #50) and found that guess was wrong — the EHR sends
-encounter_id as a string there too, so the type mismatch was never the actual
-cause of the reported bug.
-
-The actual cause turned out to be a vitals entry charted with no encounter_id
-at all, standalone, outside the visit flow (confirmed live). A date-fallback
-fix was tried (match by entry_date when there's no encounter_id match) and
-reverted: Vibhu showed it leaks another visit's vitals across two same-day
-encounters (CharmEHR sets a *linked* entry's entry_date to its own encounter's
-date too, so date alone can't tell two visits apart), and CharmEHR's own
-encounter view doesn't show a standalone entry on the visit either — so the
-review's empty list was already correct, matching the chart. Closed as
-expected behavior, not a bug; see CH-2537 for the full thread.
-
-This test is kept anyway as a cheap defensive guard — comparing as strings
-costs nothing even though no live response has been found that needs it — not
-as a fix for a confirmed bug. #35/CH-1902's rewrite of this section
-(`_REVIEW_SECTIONS`/`_read_patient_records`) already does the same str()
-comparison for "vitals" and "diagnoses"; this covers that comparison
-directly, a case #35's own test_failed_subreads_ch1902.py doesn't exercise
-since its fixtures only ever use matching string ids on both sides.
+- test_a_numeric_encounter_id_matches_the_string_review_id: a defensive guard
+  comparing encounter_id as strings on both sides. No live case has needed
+  this (the EHR sends it as a string already), but it costs nothing to keep.
+- test_a_vitals_entry_for_a_different_encounter_is_excluded: an entry linked
+  to another encounter, dated on this visit's date, must not show up here —
+  guards against a same-day-visit date-fallback leak (tried and reverted;
+  see CH-2537 for the full history).
 
 Fakes CharmHealthAPIClient — same pattern as test_review_facility_and_unlock_ch1901.py.
 """
@@ -93,8 +76,13 @@ async def test_a_numeric_encounter_id_matches_the_string_review_id(monkeypatch) 
 
 @pytest.mark.asyncio
 async def test_a_vitals_entry_for_a_different_encounter_is_excluded(monkeypatch) -> None:
+    # entry_date matches the reviewed visit's date on purpose (Vibhu, PR #50):
+    # without it, this test would pass even against the reverted date-fallback
+    # code, since that fallback only kicks in when entry_date is present. With
+    # it, this guards against that fallback (or an equivalent) ever coming
+    # back and leaking another visit's vitals into this one.
     fake = _FakeAPIClient(get_responses=_review_responses(vital_entries=[
-        {"encounter_id": 2, "vital_name": "Weight", "vital_value": "150"},
+        {"encounter_id": 2, "entry_date": "2026-10-30", "vital_name": "Weight", "vital_value": "150"},
     ]))
     _patch_client(monkeypatch, fake)
 
