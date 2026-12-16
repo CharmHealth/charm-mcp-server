@@ -842,7 +842,14 @@ def _list_view(widget_type: str, data: Dict[str, Any]) -> DataTable:
 
 def medication_list_view(data: Dict[str, Any]) -> Column:
     """Medications. Mirrors NoEHR's MedicationListWidget row: name, active pill,
-    strength/form/route, then directions and the dispense/date metadata."""
+    strength/form/route, then directions and the dispense/date metadata.
+
+    `list_truncated` gets its own banner here, not just in the JSON guidance:
+    an MCP Apps client may render this view instead of reading `content` (see
+    `app_result`'s docstring), so a flag that only lives in the JSON is
+    invisible to a caller who only looks at the rendered card. Without this,
+    a clinician viewing the widget would see what still looks like a complete
+    medication list even though the tool knows it isn't (CH-2443)."""
     def build(m: Dict[str, Any]) -> List[Any]:
         active = m.get("is_active")
         status = m.get("status") or (
@@ -862,8 +869,22 @@ def medication_list_view(data: Dict[str, Any]) -> Column:
             _joined({"d": _first(m, "directions", "sig", default=""), "m": meta}, "d", "m"),
             ident=_first(m, "patient_medication_id", "record_id", "id", default=""),
         )
-    return _records_view(_items(data, "current_medications", "medications"), build,
+    view = _records_view(_items(data, "current_medications", "medications"), build,
                          "No medications on the chart.")
+    if data.get("list_truncated"):
+        banner = Alert(
+            variant="warning",
+            icon="circle-alert",
+            children=[
+                AlertTitle(content="More medications exist"),
+                AlertDescription(
+                    content="This is not the patient's complete medication list — some medications "
+                            "are not shown. See this tool's guidance for how to see the rest."
+                ),
+            ],
+        )
+        return Column(gap=2, children=[banner, *view.children])
+    return view
 
 
 def supplement_list_view(data: Dict[str, Any]) -> Column:
