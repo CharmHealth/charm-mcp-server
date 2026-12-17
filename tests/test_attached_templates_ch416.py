@@ -181,16 +181,22 @@ class _UpdateFakeClient:
     def __init__(self, templates=None, soap_error=None, attach_responses=None,
                  save_response=None, chart_type=None, is_signed="false",
                  is_html_content=None, patient_id="p1", encounter_read_error=None,
-                 response_encounter_id="e1"):
+                 response_encounter_id="e1", confirmed_without_chart_type=False):
         self._templates = templates
         self._soap_error = soap_error
         self._attach = attach_responses or {}
         self._save = save_response if save_response is not None else {"code": "0"}
-        # None means GET /encounters/{id} comes back without an "encounter"
-        # key, which is how chart_type comes back unknown and the update
-        # action defaults to SOAP — the pre-existing behavior every other
-        # test here relies on.
+        # None (the default) means GET /encounters/{id} comes back without an
+        # "encounter" key at all, which is how chart_type comes back unknown
+        # and the update action defaults to SOAP — the pre-existing legacy
+        # fallback every other test here relies on. Set
+        # confirmed_without_chart_type=True instead to simulate a real
+        # QuickRx/paper-chart encounter: the read succeeds and matches ids,
+        # but chart_type itself comes back empty (CharmHealth nulls it right
+        # after creating a QuickRx chart) — a different case from an
+        # unconfirmed read, handled separately in the tool.
         self._chart_type = chart_type
+        self._confirmed_without_chart_type = confirmed_without_chart_type
         self._is_signed = is_signed
         self._is_html_content = is_html_content
         self._patient_id = patient_id
@@ -216,7 +222,7 @@ class _UpdateFakeClient:
             self.encounter_get_calls += 1
             if self._encounter_read_error:
                 raise self._encounter_read_error
-            if self._chart_type is None:
+            if self._chart_type is None and not self._confirmed_without_chart_type:
                 return {}
             encounter = {
                 "encounter_id": self._response_encounter_id,
@@ -783,6 +789,21 @@ async def test_html_note_is_escaped_and_sent_with_is_html_yes(monkeypatch) -> No
 
 
 @pytest.mark.asyncio
+async def test_html_note_normalizes_windows_line_endings(monkeypatch) -> None:
+    """Replacing only "\\n" would leave a stray "\\r" sitting in front of
+    every <br> for \\r\\n input."""
+    fake = _UpdateFakeClient(chart_type="Brief", is_html_content="true")
+
+    result = await _update(monkeypatch, fake, symptoms="fatigue\r\nchills\rnausea")
+
+    assert fake.non_soap_save_calls() == [{
+        "symptoms": "fatigue<br>chills<br>nausea",
+        "is_html": "Yes",
+    }]
+    assert result["updated"] is True
+
+
+@pytest.mark.asyncio
 async def test_plain_note_is_sent_as_is_with_is_html_no(monkeypatch) -> None:
     fake = _UpdateFakeClient(chart_type="Brief", is_html_content="false")
 
@@ -847,15 +868,71 @@ async def test_soap_save_does_not_get_the_is_html_treatment(monkeypatch) -> None
     assert result["updated"] is True
 
 
-# ── manageEncounter(action="update") on a QuickRx chart ──────────────────
+# ── manageEncounter(action="update") on a QuickRx / no-chart_type encounter
 #
-# QuickRx is a documented chart type this tool doesn't handle yet —
-# EncounterAction.java auto-approves a QuickRx encounter and clears its
-# CHART_NOTES_TYPE back to null right after creation.
+# A real QuickRx encounter's chart_type comes back empty, not the literal
+# string "QuickRx": ChartsBeanImpl.java:736-750 approves it and clears
+# CHART_NOTES_TYPE to null right at creation, and GET /encounters/{id} takes
+# chart_type straight from that column. The two tests below pin the real
+# case (confirmed_without_chart_type=True, chart_type empty). The literal
+# "QuickRx" string match is defense-in-depth only — verified separately
+# further down since it's a different, hypothetical code path.
+
+
+@pytest.mark.asyncio
+async def test_confirmed_encounter_with_no_chart_type_is_refused(monkeypatch) -> None:
+    """This is what a real QuickRx (or paper-chart) encounter looks like:
+    the read succeeds and ids match, but chart_type is empty — not the
+    literal string "QuickRx"."""
+    fake = _UpdateFakeClient(confirmed_without_chart_type=True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "no chart_type" in body["error"]
+    assert "QuickRx" in body["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_confirmed_encounter_with_no_chart_type_refuses_legacy_fields_too(monkeypatch) -> None:
+    """Unlike a genuinely unconfirmed read, a confirmed-but-empty chart_type
+    must not fall back to the legacy "default to SOAP" behavior for
+    template_ids/entries/chief_complaint either — that's exactly the gap
+    that let a write land as SOAP note rows on a non-SOAP chart."""
+    fake = _UpdateFakeClient(confirmed_without_chart_type=True)
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, chief_complaint="cough")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "no chart_type" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_signed_check_fires_even_with_no_chart_type_when_no_write_is_attempted_there(monkeypatch) -> None:
+    """The no-chart_type refusal takes priority over the signed error when
+    both apply (a real QuickRx encounter is signed from creation) — telling
+    the caller to unlock first would be misleading since it would never
+    become writable regardless of sign status."""
+    fake = _UpdateFakeClient(confirmed_without_chart_type=True, is_signed="true")
+
+    with pytest.raises(ToolError) as exc_info:
+        await _update(monkeypatch, fake, symptoms="fatigue")
+
+    body = json.loads(str(exc_info.value))
+    assert fake.posts == []
+    assert "no chart_type" in body["error"]
+    assert "signed" not in body["error"]
 
 
 @pytest.mark.asyncio
 async def test_quickrx_chart_is_refused(monkeypatch) -> None:
+    """Defense-in-depth: chart_type coming back as the literal string
+    "QuickRx" isn't what the real EHR does (see above), but is refused the
+    same way if it ever happens."""
     fake = _UpdateFakeClient(chart_type="QuickRx")
 
     with pytest.raises(ToolError) as exc_info:
