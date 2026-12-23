@@ -194,7 +194,14 @@ async def test_providers_failed_read_surfaces_the_error_not_zero_providers(monke
 
 
 @pytest.mark.asyncio
-async def test_overview_providers_failed_read_surfaces_the_error(monkeypatch) -> None:
+async def test_overview_providers_failed_read_is_flagged_not_raised(monkeypatch) -> None:
+    """A failed providers read doesn't fail the whole overview — same CH-1902
+    flag-and-continue convention every other section here uses (see
+    test_failed_subreads_ch1902.py::test_the_practice_overview_flags_a_failed_section).
+    An earlier version of this fix raised ToolError instead (review finding on
+    PR #51), but that made providers an inconsistent outlier against every other
+    compound read in this repo, and discarded facilities/vitals/templates data
+    that had already been read successfully."""
     fake = _FakeAPIClient(get_responses={
         "/facilities": {"facilities": []},
         "/members": {"error": "HTTP 503: Service Unavailable"},
@@ -203,11 +210,11 @@ async def test_overview_providers_failed_read_surfaces_the_error(monkeypatch) ->
     })
     _patch_client(monkeypatch, fake)
 
-    with pytest.raises(ToolError) as exc_info:
-        await core_tools.getPracticeInfo(info_type="overview")
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
 
-    payload = json.loads(str(exc_info.value))
-    assert "503" in payload["error"]
+    assert result["providers_unavailable"] is True
+    assert "providers" not in result and "provider_count" not in result
+    assert "Could not be read just now: providers" in result["guidance"]
 
 
 @pytest.mark.asyncio
