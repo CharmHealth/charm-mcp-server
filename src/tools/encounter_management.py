@@ -13,8 +13,6 @@ from common.utils import (
     read_failure,
     set_list_truncated,
     strip_empty_values,
-    read_failure,
-    failed_read_result,
 )
 import logging
 from telemetry import telemetry, with_tool_metrics

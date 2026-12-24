@@ -11,8 +11,6 @@ from common.utils import (
     read_failure,
     set_list_truncated,
     strip_empty_values,
-    read_failure,
-    failed_read_result,
 )
 import logging
 from telemetry import telemetry, with_tool_metrics
@@ -384,10 +382,13 @@ async def getPracticeInfo(
                     # CH-2315: this case previously sent no per_page and never read
                     # page_context at all, despite being cited in the original ticket as
                     # the "already does this right" pattern — that pattern is actually
-                    # "providers_by_privilege" below, a separate case. per_page raised to
-                    # 100 to match that case, for the same reason: this feeds scheduling/
-                    # documentation decisions, not just a cosmetic count.
-                    providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 100})
+                    # "providers_by_privilege" below, a separate case. per_page explicitly
+                    # set to 200 — confirmed live (2026-12-24) that /members with no
+                    # per_page already defaults to 200 (page_context.per_page: "200"),
+                    # so the first cut of this fix (per_page=100) was a regression: it
+                    # returned FEWER providers than main's old no-per_page behavior for
+                    # any practice with 101-200 (review finding on PR #51, Vibhu).
+                    providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 200})
                     # A failed read must not read as zero providers / a complete,
                     # short list — same false-complete trap as the other sites this
                     # PR touches (review finding on PR #51).
@@ -398,7 +399,7 @@ async def getPracticeInfo(
                     truncated = set_list_truncated(result, providers_response, returned=result["provider_count"])
                     guidance = "Use provider IDs (member_id) from this list when scheduling appointments or documenting encounters. Only providers with 'sign_encounter' privilege can sign clinical documentation."
                     if truncated:
-                        guidance += " WARNING: this list is truncated — more providers exist than are shown here. The practice has more than 100 members with this privilege; pagination isn't fully implemented for this info_type yet."
+                        guidance += " WARNING: this list is truncated — more providers exist than are shown here. The practice has more than 200 members with this privilege; pagination isn't fully implemented for this info_type yet."
                     result["guidance"] = guidance
                 case "vitals":
                     vitals_response = await client.get("/vitals/metrics")
@@ -413,7 +414,9 @@ async def getPracticeInfo(
                     # would claim the practice has none (CH-1902).
                     overview_reads = [
                         ("facilities", "facility_count", "/facilities", None, "facilities"),
-                        ("providers", "provider_count", "/members", {"privilege": "sign_encounter", "per_page": 100}, "members"),
+                        # per_page=200: confirmed live (2026-12-24) that /members with no
+                        # per_page already defaults to 200 (review finding on PR #51, Vibhu).
+                        ("providers", "provider_count", "/members", {"privilege": "sign_encounter", "per_page": 200}, "members"),
                         ("available_vitals", "vital_types_count", "/vitals/metrics", None, "vitals"),
                         ("templates", "template_count", "/templates", {"template_filter": "all_templates", "per_page": 100}, "templates"),
                     ]
@@ -442,14 +445,19 @@ async def getPracticeInfo(
                             # independent lists (facilities, vitals, templates), and only
                             # providers is known to paginate here. Named plainly in the guidance
                             # so it isn't read as covering the other sections too.
-                            providers_truncated = set_list_truncated(result, section_response, returned=len(items))
+                            # A bare list (isinstance check above) has no page_context to read —
+                            # set_list_truncated/page_has_more both call .get() on the response
+                            # and would raise on a list (review finding on PR #51, Vibhu).
+                            if not isinstance(section_response, list):
+                                providers_truncated = set_list_truncated(result, section_response, returned=len(items))
                         elif key == "templates":
                             # Same per_page=100 cap as the standalone "templates" case, and it
                             # was silently uncounted here before this fix — the top-level
                             # list_truncated below reflected providers only, even though
                             # templates can be truncated independently (review finding on
                             # PR #51).
-                            templates_truncated = page_has_more(section_response)
+                            if not isinstance(section_response, list):
+                                templates_truncated = page_has_more(section_response)
                         result[key] = items
                         result[count_key] = len(items)
 
@@ -472,7 +480,7 @@ async def getPracticeInfo(
                             "Don't treat those as empty; retry, or request that info_type on its own."
                         )
                     if providers_truncated:
-                        result["guidance"] += " WARNING: the providers section above is truncated — more providers exist than are shown. The practice has more than 100 members with this privilege; pagination isn't fully implemented for this info_type yet."
+                        result["guidance"] += " WARNING: the providers section above is truncated — more providers exist than are shown. The practice has more than 200 members with this privilege; pagination isn't fully implemented for this info_type yet."
                     if templates_truncated:
                         result["guidance"] += " WARNING: the templates section above is truncated — more templates exist than are shown. The practice has more than 100 templates; pagination isn't fully implemented for this info_type yet."
 

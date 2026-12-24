@@ -7,10 +7,11 @@ and "overview" cases called the same /members endpoint with no per_page and
 never read page_context at all, despite the ticket reading as if
 getPracticeInfo were already done.
 
-/members is on the generic ReportSelectQuery engine (same as
-providers_by_privilege, already confirmed working) — per_page raised to 100
-to match that case, since both feed scheduling/documentation/authorization
-decisions, not a cosmetic count.
+/members is on the generic ReportSelectQuery engine. per_page is explicitly
+set to 200 — confirmed live (2026-12-24) that /members with no per_page
+already defaults to 200 (page_context.per_page: "200"); an earlier version of
+this fix sent per_page=100, which was a regression (review finding on PR #51,
+Vibhu).
 
 Fixture copied rather than imported from tests.test_entity_name_fields — per
 the CH-2081 PR review, importing fixtures across test files resolves under
@@ -66,7 +67,7 @@ def _payload(tool_result) -> dict:
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_providers_per_page_is_now_sent_matching_providers_by_privilege(monkeypatch) -> None:
+async def test_providers_per_page_is_now_sent_matching_the_ehrs_own_default(monkeypatch) -> None:
     fake = _FakeAPIClient(get_responses={
         "/members": {"members": _members(1), "page_context": {"has_more_page": False}},
     })
@@ -76,7 +77,7 @@ async def test_providers_per_page_is_now_sent_matching_providers_by_privilege(mo
 
     endpoint, params = fake.get_calls[0]
     assert endpoint == "/members"
-    assert params["per_page"] == 100
+    assert params["per_page"] == 200
     assert params["privilege"] == "sign_encounter"
 
 
@@ -138,7 +139,7 @@ async def test_overview_providers_per_page_is_now_sent(monkeypatch) -> None:
 
     members_calls = [c for c in fake.get_calls if c[0] == "/members"]
     assert len(members_calls) == 1
-    assert members_calls[0][1]["per_page"] == 100
+    assert members_calls[0][1]["per_page"] == 200
 
 
 @pytest.mark.asyncio
@@ -174,6 +175,43 @@ async def test_overview_single_page_providers_is_not_flagged(monkeypatch) -> Non
     assert result["list_truncated"] is False
     assert "WARNING" not in result["guidance"]
     assert result["provider_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_overview_providers_bare_list_is_not_truncated(monkeypatch) -> None:
+    """A bare list has no page_context — set_list_truncated/page_has_more both
+    call .get() on the response and would raise AttributeError on a list
+    (review finding on PR #51, Vibhu). read_failure treats a bare list as a
+    success (same as the pre-existing facilities case), so this must not crash
+    the whole overview."""
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": _members(2),
+        "/vitals/metrics": {"vitals": []},
+        "/templates": {"templates": []},
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert result["provider_count"] == 2
+    assert result["list_truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_overview_templates_bare_list_is_not_truncated(monkeypatch) -> None:
+    fake = _FakeAPIClient(get_responses={
+        "/facilities": {"facilities": []},
+        "/members": {"members": [], "page_context": {"has_more_page": False}},
+        "/vitals/metrics": {"vitals": []},
+        "/templates": [{"template_id": "t1"}],
+    })
+    _patch_client(monkeypatch, fake)
+
+    result = _payload(await core_tools.getPracticeInfo(info_type="overview"))
+
+    assert result["template_count"] == 1
+    assert result["list_truncated"] is False
 
 
 # ---------------------------------------------------------------------------
