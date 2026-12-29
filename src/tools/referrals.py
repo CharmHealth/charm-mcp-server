@@ -3,7 +3,13 @@ from common.auth import resolve_auth
 from typing import Optional, List, Dict, Any, Literal, Union
 from datetime import date
 from api import CharmHealthAPIClient
-from common.utils import strip_empty_values
+from common.utils import (
+    build_empty_page_guidance,
+    build_truncation_warning,
+    page_has_more,
+    set_list_truncated,
+    strip_empty_values,
+)
 import json
 import logging
 from telemetry import telemetry, with_tool_metrics
@@ -236,7 +242,9 @@ async def manageReferrals(
       facility_id, response_status, page, per_page, plus the direction's party-id
       fields (from_member/to_internal_member/to_external_member for "out";
       to_member/from_internal_member/from_external_member for "in") to filter by
-      provider.
+      provider. The EHR paginates this server-side (default 25 per page) — a
+      referral list result carries list_truncated; when true more referrals exist
+      than are shown here. Pass page=2, page=3, ... to read the rest.
     - "get": Fetch a single referral (referral_id required).
     - "update": Update an existing referral (referral_id required). The real backend
       does a FULL ROW OVERWRITE, not a partial patch — any field you omit gets wiped
@@ -514,10 +522,33 @@ async def manageReferrals(
                     referrals = response if isinstance(response, list) else (response.get(wrapper_key) or [])
                     referrals = [_mask_notes_pointer(r) for r in referrals]
                     result: Dict[str, Any] = {"referrals": referrals, "total_count": len(referrals)}
-                    result["guidance"] = (
-                        f"Found {len(referrals)} referral(s)." if referrals
-                        else "No referrals found matching the filters."
-                    )
+
+                    # /referrals/out and /referrals/in both run on the generic
+                    # ReportSelectQuery engine with a <PageContext> block (confirmed
+                    # against APIRequestByGet.xml:4031-4058, default per_page=25) — same
+                    # engine as allergies/supplements/notes/recalls, so page_context is
+                    # real here. response is occasionally a bare list rather than the
+                    # wrapped dict (see above); page_context can't exist on that shape,
+                    # so fall back to {} rather than crashing — page_has_more() then
+                    # correctly reads as "no signal available" instead of guessing.
+                    page_context_source = response if isinstance(response, dict) else {}
+                    truncated = set_list_truncated(result, page_context_source, returned=len(referrals))
+                    _api_has_more = page_has_more(page_context_source)
+
+                    if referrals:
+                        guidance = f"Showing {len(referrals)} referral(s) on this page."
+                        if truncated:
+                            guidance = build_truncation_warning(
+                                guidance, "referrals", api_has_more=_api_has_more,
+                                limit_dropped=False, page=page,
+                            )
+                    else:
+                        guidance = build_empty_page_guidance(
+                            "referrals", total_count=0, filtered_count=0, page=page,
+                            api_has_more=_api_has_more, limit=None,
+                            none_documented_msg="No referrals found matching the filters.",
+                        )
+                    result["guidance"] = guidance
                     return strip_empty_values(result)
 
                 case "get":

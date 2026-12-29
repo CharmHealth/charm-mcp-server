@@ -329,7 +329,7 @@ async def test_a_non_empty_result_never_pays_for_the_lookup(monkeypatch) -> None
         {"/appointments": {"appointments": [{"appointment_id": "a1"}]},
          "/facilities": FACILITIES})
 
-    assert "Found" in payload["guidance"]
+    assert "Showing" in payload["guidance"]
     assert "/facilities" not in client.calls
 
 

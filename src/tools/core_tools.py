@@ -4,7 +4,14 @@ from common.app_views import app_result
 from typing import Optional, List, Dict, Any, Literal, TypedDict
 from datetime import date
 from api import CharmHealthAPIClient
-from common.utils import build_params_from_locals, strip_empty_values, read_failure, failed_read_result
+from common.utils import (
+    build_params_from_locals,
+    failed_read_result,
+    page_has_more,
+    read_failure,
+    set_list_truncated,
+    strip_empty_values,
+)
 import logging
 from telemetry import telemetry, with_tool_metrics
 
@@ -371,12 +378,29 @@ async def getPracticeInfo(
                     result["facilities"] = facilities_response.get("facilities") or []
                     result["guidance"] = "Use facility IDs from this list when scheduling appointments or creating encounters. Each patient must be assigned to at least one facility."
                 case "providers":
-                    # Get providers (members with sign encounter privilege)
-                    providers_response = await client.get("/members", params={"privilege": "sign_encounter"})
-                    if reason := read_failure(providers_response):
+                    # Get providers (members with sign encounter privilege).
+                    # CH-2315: this case previously sent no per_page and never read
+                    # page_context at all, despite being cited in the original ticket as
+                    # the "already does this right" pattern — that pattern is actually
+                    # "providers_by_privilege" below, a separate case. per_page explicitly
+                    # set to 200 — confirmed live (2026-12-24) that /members with no
+                    # per_page already defaults to 200 (page_context.per_page: "200"),
+                    # so the first cut of this fix (per_page=100) was a regression: it
+                    # returned FEWER providers than main's old no-per_page behavior for
+                    # any practice with 101-200 (review finding on PR #51, Vibhu).
+                    providers_response = await client.get("/members", params={"privilege": "sign_encounter", "per_page": 200})
+                    # A failed read must not read as zero providers / a complete,
+                    # short list — same false-complete trap as the other sites this
+                    # PR touches (review finding on PR #51).
+                    if (reason := read_failure(providers_response)) is not None:
                         return failed_read_result("providers", reason)
                     result["providers"] = _add_provider_name(providers_response.get("members") or [])
-                    result["guidance"] = "Use provider IDs (member_id) from this list when scheduling appointments or documenting encounters. Only providers with 'sign_encounter' privilege can sign clinical documentation."
+                    result["provider_count"] = len(result["providers"])
+                    truncated = set_list_truncated(result, providers_response, returned=result["provider_count"])
+                    guidance = "Use provider IDs (member_id) from this list when scheduling appointments or documenting encounters. Only providers with 'sign_encounter' privilege can sign clinical documentation."
+                    if truncated:
+                        guidance += " WARNING: this list is truncated — more providers exist than are shown here. The practice has more than 200 members with this privilege; pagination isn't fully implemented for this info_type yet."
+                    result["guidance"] = guidance
                 case "vitals":
                     vitals_response = await client.get("/vitals/metrics")
                     if reason := read_failure(vitals_response):
@@ -390,17 +414,21 @@ async def getPracticeInfo(
                     # would claim the practice has none (CH-1902).
                     overview_reads = [
                         ("facilities", "facility_count", "/facilities", None, "facilities"),
-                        ("providers", "provider_count", "/members", {"privilege": "sign_encounter"}, "members"),
+                        # per_page=200: confirmed live (2026-12-24) that /members with no
+                        # per_page already defaults to 200 (review finding on PR #51, Vibhu).
+                        ("providers", "provider_count", "/members", {"privilege": "sign_encounter", "per_page": 200}, "members"),
                         ("available_vitals", "vital_types_count", "/vitals/metrics", None, "vitals"),
                         ("templates", "template_count", "/templates", {"template_filter": "all_templates", "per_page": 100}, "templates"),
                     ]
                     unavailable = []
+                    providers_truncated = False
+                    templates_truncated = False
                     for key, count_key, endpoint, read_params, response_key in overview_reads:
                         try:
                             section_response = await client.get(endpoint, params=read_params)
                         except Exception as e:
                             section_response = {"error": str(e)}
-                        if reason := read_failure(section_response):
+                        if (reason := read_failure(section_response)) is not None:
                             logger.warning(f"Could not fetch {key} in overview: {reason}")
                             result[f"{key}_unavailable"] = True
                             unavailable.append(key)
@@ -413,15 +441,48 @@ async def getPracticeInfo(
                             items = section_response.get(response_key) or []
                         if key == "providers":
                             items = _add_provider_name(items)
+                            # Reflects the providers section only — overview aggregates several
+                            # independent lists (facilities, vitals, templates), and only
+                            # providers is known to paginate here. Named plainly in the guidance
+                            # so it isn't read as covering the other sections too.
+                            # A bare list (isinstance check above) has no page_context to read —
+                            # set_list_truncated/page_has_more both call .get() on the response
+                            # and would raise on a list (review finding on PR #51, Vibhu).
+                            if not isinstance(section_response, list):
+                                providers_truncated = set_list_truncated(result, section_response, returned=len(items))
+                        elif key == "templates":
+                            # Same per_page=100 cap as the standalone "templates" case, and it
+                            # was silently uncounted here before this fix — the top-level
+                            # list_truncated below reflected providers only, even though
+                            # templates can be truncated independently (review finding on
+                            # PR #51).
+                            if not isinstance(section_response, list):
+                                templates_truncated = page_has_more(section_response)
                         result[key] = items
                         result[count_key] = len(items)
 
-                    result["guidance"] = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
+                    # ORed rather than overwritten: either section being truncated makes
+                    # the overview as a whole incomplete. The guidance below still names
+                    # which section(s), so "truncated somewhere" doesn't read as "providers
+                    # specifically" when it was actually templates, or both.
+                    result["list_truncated"] = providers_truncated or templates_truncated
+
+                    # Never claim "complete" in the same breath as a truncation WARNING
+                    # (review finding on PR #51) — a reader skimming past the opening
+                    # sentence could take "complete" at face value.
+                    if providers_truncated or templates_truncated:
+                        result["guidance"] = "Practice overview retrieved, but not complete — see the warnings below. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
+                    else:
+                        result["guidance"] = "Practice overview complete. Use specific info_type values to get detailed lists with IDs needed for patient operations. Use info_type='template_details' with template_ids to get full entry schemas for SOAP templates."
                     if unavailable:
                         result["guidance"] += (
                             f" Could not be read just now: {', '.join(unavailable)}. "
                             "Don't treat those as empty; retry, or request that info_type on its own."
                         )
+                    if providers_truncated:
+                        result["guidance"] += " WARNING: the providers section above is truncated — more providers exist than are shown. The practice has more than 200 members with this privilege; pagination isn't fully implemented for this info_type yet."
+                    if templates_truncated:
+                        result["guidance"] += " WARNING: the templates section above is truncated — more templates exist than are shown. The practice has more than 100 templates; pagination isn't fully implemented for this info_type yet."
 
                 case "templates":
                     templates_response = await client.get("/templates", params={"template_filter": "all_templates", "per_page": 100})
@@ -429,7 +490,14 @@ async def getPracticeInfo(
                         return failed_read_result("templates", reason)
                     result["templates"] = templates_response.get("templates") or []
                     result["template_count"] = len(result["templates"])
-                    result["guidance"] = "Use template_id values from this list with info_type='template_details' to fetch full entry schemas. Filter by template_type (e.g. 'SOAP', 'Chief Complaints', 'Symptoms', 'Physical Examination', 'Assessment Notes', 'Diagnosis') to find relevant templates."
+                    # Same per_page=100 cap as every other templates fetch in this file —
+                    # this standalone case never read page_context either, until Vibhu's
+                    # second review on PR #51 caught it alongside the overview instance.
+                    truncated = set_list_truncated(result, templates_response, returned=result["template_count"])
+                    guidance = "Use template_id values from this list with info_type='template_details' to fetch full entry schemas. Filter by template_type (e.g. 'SOAP', 'Chief Complaints', 'Symptoms', 'Physical Examination', 'Assessment Notes', 'Diagnosis') to find relevant templates."
+                    if truncated:
+                        guidance += " WARNING: this list is truncated — more templates exist than are shown here. The practice has more than 100 templates; pagination isn't fully implemented for this info_type yet."
+                    result["guidance"] = guidance
 
                 case "template_details":
                     if not template_ids:
