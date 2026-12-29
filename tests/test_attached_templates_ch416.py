@@ -179,24 +179,20 @@ async def test_soap_fetch_failure_does_not_break_review(monkeypatch) -> None:
 
 class _UpdateFakeClient:
     def __init__(self, templates=None, soap_error=None, attach_responses=None,
-                 save_response=None, chart_type=None, is_signed="false",
+                 save_response=None, chart_type="SOAP", is_signed="false",
                  is_html_content=None, patient_id="p1", encounter_read_error=None,
-                 response_encounter_id="e1", confirmed_without_chart_type=False):
+                 response_encounter_id="e1", encounter_response=None):
         self._templates = templates
         self._soap_error = soap_error
         self._attach = attach_responses or {}
         self._save = save_response if save_response is not None else {"code": "0"}
-        # None (the default) means GET /encounters/{id} comes back without an
-        # "encounter" key at all, which is how chart_type comes back unknown
-        # and the update action defaults to SOAP — the pre-existing legacy
-        # fallback every other test here relies on. Set
-        # confirmed_without_chart_type=True instead to simulate a real
-        # QuickRx/paper-chart encounter: the read succeeds and matches ids,
-        # but chart_type itself comes back empty (CharmHealth nulls it right
-        # after creating a QuickRx chart) — a different case from an
-        # unconfirmed read, handled separately in the tool.
+        # The default is an ordinary unsigned SOAP encounter belonging to p1.
+        # chart_type=None is a real QuickRx/paper chart: the read succeeds and
+        # the ids match, but chart_type is empty. encounter_response replaces
+        # the whole GET /encounters/{id} answer, for reads that don't confirm
+        # the encounter.
         self._chart_type = chart_type
-        self._confirmed_without_chart_type = confirmed_without_chart_type
+        self._encounter_response = encounter_response
         self._is_signed = is_signed
         self._is_html_content = is_html_content
         self._patient_id = patient_id
@@ -222,8 +218,8 @@ class _UpdateFakeClient:
             self.encounter_get_calls += 1
             if self._encounter_read_error:
                 raise self._encounter_read_error
-            if self._chart_type is None and not self._confirmed_without_chart_type:
-                return {}
+            if self._encounter_response is not None:
+                return self._encounter_response
             encounter = {
                 "encounter_id": self._response_encounter_id,
                 "chart_type": self._chart_type,
@@ -545,91 +541,160 @@ async def test_non_soap_only_fields_rejected_on_soap_chart(monkeypatch) -> None:
     assert "non-SOAP-chart" in body["error"]
 
 
-@pytest.mark.asyncio
-async def test_unconfirmed_chart_type_rejects_new_note_fields(monkeypatch) -> None:
-    """If GET /encounters/{id} never confirms the encounter (read failed, or
-    it belongs to a different patient_id), a new note-section field can't be
-    routed or validated safely — it must error out rather than silently
-    guess SOAP and risk writing to the wrong endpoint."""
-    fake = _UpdateFakeClient()  # "/encounters/e1" returns {}: no match, ever
+# ── manageEncounter(action="update") on an encounter it can't confirm ────
+#
+# The EHR's SOAP save finds the encounter by id alone and never compares the
+# patient, so writing without a confirmed read can land on another patient's
+# chart or on a private encounter. Every kind of write is refused, and the
+# guidance tells the caller what to do about each cause.
 
+_PRIVATE = {"error": (
+    'HTTP 400: {"code":189,"message":"The requested chart note is private and will be '
+    'accessible only to PracticeAdmin and Consulting Providers."}'
+)}
+_MISSING = {"error": (
+    'HTTP 400: {"code":189,"message":"The requested chart note is not available.'
+    'Either it is not yet started or deleted."}'
+)}
+_EHR_ERROR = {"error": 'HTTP 500: {"code":"1000","message":"Internal Error"}'}
+
+
+async def _refused_update(monkeypatch, fake, **kwargs) -> dict:
+    """Run an update that must be refused with nothing written."""
     with pytest.raises(ToolError) as exc_info:
-        await _update(monkeypatch, fake, physical_examination="clear")
-
-    body = json.loads(str(exc_info.value))
+        await _update(monkeypatch, fake, **kwargs)
     assert fake.posts == []
-    assert "chart_type" in body["error"]
+    return json.loads(str(exc_info.value))
 
 
+@pytest.mark.parametrize("fields", [
+    {"chief_complaint": "cough"},
+    {"template_ids": "tB"},
+    {"entries": '[{"entry_id": "1", "answer": "x"}]'},
+    {"assessment_notes": "stable"},
+    {"symptoms": "fatigue"},
+    {"chief_complaint": "cough", "template_ids": "tB"},
+], ids=lambda f: "+".join(f))
+@pytest.mark.parametrize("unconfirmed", [
+    {"patient_id": "someone-else"},
+    {"encounter_response": _EHR_ERROR},
+    {"encounter_response": _PRIVATE},
+    {"encounter_response": {}},
+], ids=["other_patient", "ehr_error", "private", "empty_answer"])
 @pytest.mark.asyncio
-async def test_encounter_read_exception_is_treated_as_unconfirmed(monkeypatch) -> None:
-    fake = _UpdateFakeClient(chart_type="Brief", encounter_read_error=RuntimeError("boom"))
+async def test_unconfirmed_encounter_refuses_every_write(monkeypatch, unconfirmed, fields) -> None:
+    fake = _UpdateFakeClient(templates=[AUTO], **unconfirmed)
 
-    with pytest.raises(ToolError) as exc_info:
-        await _update(monkeypatch, fake, symptoms="fatigue")
+    body = await _refused_update(monkeypatch, fake, **fields)
 
-    body = json.loads(str(exc_info.value))
-    assert fake.posts == []
-    assert "chart_type" in body["error"]
+    assert "Nothing was saved" in body["error"]
 
 
+@pytest.mark.parametrize("response", [
+    _EHR_ERROR,
+    {"error": "HTTP 429: Too Many Requests"},
+    {"error": "Request failed: timed out"},
+], ids=["500", "429", "network"])
 @pytest.mark.asyncio
-async def test_encounter_belonging_to_a_different_patient_is_treated_as_unconfirmed(monkeypatch) -> None:
-    """GET /encounters/{id} isn't filtered by patient_id — it has to be
-    checked here, or a caller could end up routing a write using another
-    patient's encounter."""
-    fake = _UpdateFakeClient(chart_type="Brief", patient_id="someone-else")
+async def test_failed_encounter_read_says_retry_shortly(monkeypatch, response) -> None:
+    """The EHR also answers HTTP 500 for a nonexistent encounter when the user
+    lacks the private-encounter privilege, so the guidance has to give a way
+    out of retrying forever."""
+    fake = _UpdateFakeClient(encounter_response=response)
 
-    with pytest.raises(ToolError) as exc_info:
-        await _update(monkeypatch, fake, symptoms="fatigue")
+    body = await _refused_update(monkeypatch, fake, chief_complaint="cough")
 
-    body = json.loads(str(exc_info.value))
-    assert fake.posts == []
-    assert "chart_type" in body["error"]
-
-
-@pytest.mark.asyncio
-async def test_encounter_id_mismatch_in_response_is_treated_as_unconfirmed(monkeypatch) -> None:
-    """Likewise if the response's own encounter_id doesn't match the one
-    requested — don't adopt another encounter's chart_type/is_signed/
-    is_html_content for this write."""
-    fake = _UpdateFakeClient(chart_type="Brief", response_encounter_id="other")
-
-    with pytest.raises(ToolError) as exc_info:
-        await _update(monkeypatch, fake, symptoms="fatigue")
-
-    body = json.loads(str(exc_info.value))
-    assert fake.posts == []
-    assert "chart_type" in body["error"]
-
-
-@pytest.mark.asyncio
-async def test_unconfirmed_chart_type_still_allows_legacy_fields(monkeypatch) -> None:
-    """template_ids/entries/chief_complaint always went to the SOAP endpoint
-    before this feature existed, regardless of actual chart_type — an
-    unconfirmed chart_type must not newly block them."""
-    fake = _UpdateFakeClient(templates=[AUTO])  # AUTO occupies position "0"
-
-    result = await _update(monkeypatch, fake, chief_complaint="cough", template_ids="tB")
-
-    assert fake.attach_calls() == [{"template_id": "tB", "position": "1"}]
-    assert fake.save_calls() == [{"chief_complaints": "cough"}]
-    assert result["updated"] is True
-
-
-@pytest.mark.asyncio
-async def test_unconfirmed_chart_type_points_to_list_instead_of_a_bare_retry(monkeypatch) -> None:
-    """A bare "retry" is bad advice here: the usual cause is that
-    encounter_id doesn't belong to patient_id, or the read failed, and an
-    identical retry gets the same answer. Point the caller at action='list'
-    instead."""
-    fake = _UpdateFakeClient()  # "/encounters/e1" returns {}: no match, ever
-
-    with pytest.raises(ToolError) as exc_info:
-        await _update(monkeypatch, fake, physical_examination="clear")
-
-    body = json.loads(str(exc_info.value))
+    assert response["error"] in body["error"]
+    assert "retry the same call shortly" in body["guidance"]
     assert "action='list'" in body["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_encounter_read_exception_says_retry_shortly(monkeypatch) -> None:
+    fake = _UpdateFakeClient(encounter_read_error=RuntimeError("boom"))
+
+    body = await _refused_update(monkeypatch, fake, chief_complaint="cough")
+
+    assert "boom" in body["error"]
+    assert "retry the same call shortly" in body["guidance"]
+
+
+@pytest.mark.asyncio
+async def test_encounter_of_a_different_patient_points_to_list(monkeypatch) -> None:
+    """GET /encounters/{id} isn't filtered by patient_id. The other patient's
+    id must not be handed back to the caller either."""
+    fake = _UpdateFakeClient(patient_id="someone-else")
+
+    body = await _refused_update(monkeypatch, fake, chief_complaint="cough")
+
+    assert "belongs to a different patient" in body["error"]
+    assert "action='list'" in body["guidance"]
+    assert "retry the same call" not in body["guidance"]
+    assert "someone-else" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("response, message", [
+    (_PRIVATE, "The requested chart note is private"),
+    (_MISSING, "The requested chart note is not available"),
+], ids=["private", "missing"])
+@pytest.mark.asyncio
+async def test_private_or_missing_encounter_passes_the_ehr_message_through(monkeypatch, response, message) -> None:
+    fake = _UpdateFakeClient(encounter_response=response)
+
+    body = await _refused_update(monkeypatch, fake, chief_complaint="cough")
+
+    assert message in body["error"]
+    assert "retrying won't help" in body["guidance"]
+    assert "action='list'" in body["guidance"]
+
+
+@pytest.mark.parametrize("status", ["401", "403"])
+@pytest.mark.asyncio
+async def test_access_failure_is_not_blamed_on_the_encounter_id(monkeypatch, status) -> None:
+    fake = _UpdateFakeClient(encounter_response={"error": f"HTTP {status}: denied"})
+
+    body = await _refused_update(monkeypatch, fake, chief_complaint="cough")
+
+    assert "permission problem" in body["guidance"]
+    assert "action='list'" not in body["guidance"]
+
+
+@pytest.mark.parametrize("unconfirmed", [
+    {"response_encounter_id": "other"},
+    {"patient_id": None},
+], ids=["other_encounter", "no_patient_id"])
+@pytest.mark.asyncio
+async def test_answer_that_does_not_identify_the_encounter_is_refused(monkeypatch, unconfirmed) -> None:
+    """Don't adopt another encounter's chart_type/is_signed/is_html_content,
+    and don't call it a different patient's when no patient was given."""
+    fake = _UpdateFakeClient(**unconfirmed)
+
+    body = await _refused_update(monkeypatch, fake, chief_complaint="cough")
+
+    assert "did not contain this encounter" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_numeric_ids_in_the_encounter_read_still_match(monkeypatch) -> None:
+    """The ids may come back as JSON numbers; that isn't a mismatch."""
+    fake = _UpdateFakeClient(encounter_response={"encounter": {
+        "encounter_id": 11, "patient_id": 22, "chart_type": "SOAP", "is_signed": "false",
+    }})
+    fake.get = _answer_any_encounter(fake)
+    monkeypatch.setattr(encounter_management, "CharmHealthAPIClient", lambda **kw: fake)
+
+    result = await encounter_management.manageEncounter(
+        action="update", patient_id="22", encounter_id="11", chief_complaint="cough",
+    )
+
+    assert result["updated"] is True
+    assert fake.posts == [("/soap/encounters/11", {"chief_complaints": "cough"})]
+
+
+def _answer_any_encounter(fake):
+    async def get(endpoint, params=None):
+        return fake._encounter_response
+    return get
 
 
 # ── manageEncounter(action="update") on a signed encounter ──────────────
@@ -766,6 +831,19 @@ async def test_a_no_op_update_says_so_without_reading_as_failure(monkeypatch) ->
     assert "success" in result["message"]
 
 
+@pytest.mark.asyncio
+async def test_an_empty_string_is_reported_as_not_saved(monkeypatch) -> None:
+    """An empty string is dropped, not sent, so the caller must not be left
+    thinking the section was cleared."""
+    fake = _UpdateFakeClient()
+
+    result = await _update(monkeypatch, fake, assessment_notes="")
+
+    assert fake.posts == []
+    assert result["updated"] is False
+    assert "Nothing was saved" in result["guidance"]
+
+
 # ── manageEncounter(action="update") IS_HTML on a non-SOAP save ─────────
 #
 # addOrUpdateEncounterNotes re-sets PhysicianNotes.IS_HTML on every call
@@ -874,7 +952,7 @@ async def test_soap_save_does_not_get_the_is_html_treatment(monkeypatch) -> None
 # string "QuickRx": ChartsBeanImpl.java:736-750 approves it and clears
 # CHART_NOTES_TYPE to null right at creation, and GET /encounters/{id} takes
 # chart_type straight from that column. The two tests below pin the real
-# case (confirmed_without_chart_type=True, chart_type empty). The literal
+# case (chart_type=None). The literal
 # "QuickRx" string match is defense-in-depth only — verified separately
 # further down since it's a different, hypothetical code path.
 
@@ -884,7 +962,7 @@ async def test_confirmed_encounter_with_no_chart_type_is_refused(monkeypatch) ->
     """This is what a real QuickRx (or paper-chart) encounter looks like:
     the read succeeds and ids match, but chart_type is empty — not the
     literal string "QuickRx"."""
-    fake = _UpdateFakeClient(confirmed_without_chart_type=True)
+    fake = _UpdateFakeClient(chart_type=None)
 
     with pytest.raises(ToolError) as exc_info:
         await _update(monkeypatch, fake, symptoms="fatigue")
@@ -897,11 +975,10 @@ async def test_confirmed_encounter_with_no_chart_type_is_refused(monkeypatch) ->
 
 @pytest.mark.asyncio
 async def test_confirmed_encounter_with_no_chart_type_refuses_legacy_fields_too(monkeypatch) -> None:
-    """Unlike a genuinely unconfirmed read, a confirmed-but-empty chart_type
-    must not fall back to the legacy "default to SOAP" behavior for
-    template_ids/entries/chief_complaint either — that's exactly the gap
-    that let a write land as SOAP note rows on a non-SOAP chart."""
-    fake = _UpdateFakeClient(confirmed_without_chart_type=True)
+    """chief_complaint must not be sent to the SOAP save here: the EHR accepts
+    a null chart_type there, and would write SOAP note rows onto a chart that
+    was never SOAP."""
+    fake = _UpdateFakeClient(chart_type=None)
 
     with pytest.raises(ToolError) as exc_info:
         await _update(monkeypatch, fake, chief_complaint="cough")
@@ -917,7 +994,7 @@ async def test_signed_check_fires_even_with_no_chart_type_when_no_write_is_attem
     both apply (a real QuickRx encounter is signed from creation) — telling
     the caller to unlock first would be misleading since it would never
     become writable regardless of sign status."""
-    fake = _UpdateFakeClient(confirmed_without_chart_type=True, is_signed="true")
+    fake = _UpdateFakeClient(chart_type=None, is_signed="true")
 
     with pytest.raises(ToolError) as exc_info:
         await _update(monkeypatch, fake, symptoms="fatigue")
