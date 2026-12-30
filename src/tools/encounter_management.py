@@ -14,12 +14,89 @@ from common.utils import (
     set_list_truncated,
     strip_empty_values,
 )
+from html import escape as _html_escape
 import logging
+import re
 from telemetry import telemetry, with_tool_metrics
 
 logger = logging.getLogger(__name__)
 
 encounter_management_mcp = FastMCP(name="CharmHealth Encounter Management MCP Server")
+
+
+def _is_truthy_flag(value) -> bool:
+    """True for any of the encodings a boolean-ish EHR field might come back
+    as ("true", "yes", "1"), case-insensitively. Used for fields whose
+    EntityXMLFormat.xml tag has no explicit type="boolean" (unlike this
+    file's other is_approved reads), so the live wire encoding isn't pinned
+    down — matching only "true" risked silently treating a signed or
+    HTML-formatted encounter as neither."""
+    return str(value).strip().lower() in ("true", "yes", "1")
+
+
+def _as_html_note_value(value: str) -> str:
+    """Match the web editor's HTML note format: escape the text and turn
+    newlines into <br> line breaks. Used only for a non-SOAP note save whose
+    current note is HTML (ChartsBeanImpl.addOrUpdateEncounterNotes), so the
+    stored row stays one consistently-formatted note instead of a plain-text
+    section next to HTML ones."""
+    # Normalize \r\n and bare \r first — replacing only "\n" would leave a
+    # stray \r sitting in front of every <br> for Windows-style line endings.
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    return _html_escape(normalized).replace("\n", "<br>")
+
+
+def _refuse_unconfirmed_encounter(response, encounter_id, patient_id) -> Optional[Dict[str, Any]]:
+    """The error to return when a GET /encounters/{encounter_id} answer doesn't
+    prove the encounter is this patient's, or None when it does.
+
+    The EHR's SOAP save and template attach find the encounter by id alone and
+    never compare the patient, so this is the only thing stopping a mismatched
+    pair of ids from writing to another patient's chart. The guidance differs by
+    cause because the caller's next step does.
+    """
+    reason = read_failure(response)
+    encounter = response.get("encounter") if reason is None and isinstance(response, dict) else None
+    if reason is None and (
+        not isinstance(encounter, dict)
+        or str(encounter.get("encounter_id")) != str(encounter_id)
+        or not encounter.get("patient_id")
+    ):
+        reason = "the response did not contain this encounter"
+
+    if reason is None:
+        if str(encounter["patient_id"]) == str(patient_id):
+            return None
+        return {
+            "error": f"Encounter {encounter_id} belongs to a different patient, not patient_id {patient_id}. Nothing was saved.",
+            "guidance": "Retrying with the same ids won't help. Use action='list' with this patient_id to find the right encounter_id, and confirm the patient before writing.",
+        }
+
+    error = f"Could not read encounter {encounter_id}: {reason}. Nothing was saved."
+    status_match = re.match(r"HTTP (\d{3})", reason)
+    status = int(status_match.group(1)) if status_match else None
+    if status in (401, 403):
+        guidance = (
+            "This is a sign-in or permission problem, not a wrong encounter_id, so retrying won't help. "
+            "The user needs to sign in again or be given access."
+        )
+    elif status is not None and 400 <= status < 500 and status != 429:
+        guidance = (
+            "CharmHealth refused to open this encounter, so retrying won't help. Tell the user the reason in the error. "
+            "If the encounter is private, only someone with access to it can update it. "
+            "If it is missing or deleted, use action='list' with this patient_id to find the right encounter_id."
+        )
+    else:
+        # A nonexistent encounter_id also lands here for a user without the
+        # private-encounter privilege: the EHR's privacy check throws a plain
+        # Exception (ConsultationUtil.isPrivateConsultationAccessible), which
+        # it reports as HTTP 500 "Internal Error".
+        guidance = (
+            "This is usually temporary: retry the same call shortly. If it keeps failing, the encounter_id may not exist — "
+            "use action='list' with this patient_id to check it."
+        )
+    return {"error": error, "guidance": guidance}
+
 
 def _describe_attached_templates(encounter_details: dict) -> str:
     """One line for the review guidance about this encounter's SOAP templates."""
@@ -109,6 +186,52 @@ _SOAP_NOTE_FIELDS = (
     "diets",
     "life_style",
 )
+
+
+# Param name -> EHR field name for manageEncounter(action="update")'s free-text
+# note sections on a SOAP chart, written via POST /soap/encounters/{id}. Per
+# ChartsAPIHandler.saveSOAPNotes (charm-charmehr): physical_examination,
+# assessment_notes, treatment_notes, past_medical_history, family_history,
+# social_history and diets share their read-contract spelling (_SOAP_NOTE_FIELDS
+# above); history_of_present_illness, life_style and instructions do not.
+_SOAP_NOTE_WRITE_KEYS = {
+    "physical_examination": "physical_examination",
+    "assessment_notes": "assessment_notes",
+    "treatment_notes": "treatment_notes",
+    "history_of_present_illness": "present_illness_history",
+    "past_medical_history": "past_medical_history",
+    "family_history": "family_history",
+    "social_history": "social_history",
+    "diets": "diets",
+    "life_style": "lifestyle",
+    "instructions": "patient_notes",
+}
+
+# Same, for a non-SOAP (Comprehensive/Brief/Quick) chart, written via POST
+# /patients/{patient_id}/encounters/{encounter_id}/save. Per
+# ChartsBeanImpl.addOrUpdateEncounterNotes (charm-charmehr) — this endpoint has
+# its own field set, distinct from the SOAP one above: family_history and
+# social_history collapse into one family_and_social_history field, and it adds
+# symptoms, self_notes, follow_up_appointment, review_of_systems and
+# condition_related_to, which don't exist on a SOAP chart. psychotherapy_notes
+# is also only accepted here, but this tool refuses it outright — see
+# manageEncounter's "update" handling — so it isn't in this write-key map.
+_CLINICAL_NOTE_WRITE_KEYS = {
+    "physical_examination": "physical_examination",
+    "assessment_notes": "assessment_notes",
+    "treatment_notes": "treatment_notes",
+    "history_of_present_illness": "present_illness_history",
+    "past_medical_history": "past_medical_history",
+    "family_and_social_history": "family_social_history",
+    "diets": "diets",
+    "life_style": "lifestyle",
+    "instructions": "patient_notes",
+    "symptoms": "symptoms",
+    "self_notes": "self_notes",
+    "follow_up_appointment": "followup_notes",
+    "review_of_systems": "review_of_systems",
+    "condition_related_to": "condition_related_to",
+}
 
 
 def _is_live_entry(entry: dict) -> bool:
@@ -297,6 +420,26 @@ async def manageEncounter(
     template_ids: Optional[str] = None,  # comma-separated template IDs to attach (update action)
     entries: Optional[str] = None,  # JSON array: [{"entry_id": "...", "answer": "..."}] (update action)
 
+    # Update action: free-text encounter-note sections. Shared by both chart
+    # types unless noted; chart_type is auto-detected (see <instructions>).
+    physical_examination: Optional[str] = None,
+    assessment_notes: Optional[str] = None,
+    treatment_notes: Optional[str] = None,
+    history_of_present_illness: Optional[str] = None,
+    past_medical_history: Optional[str] = None,
+    family_history: Optional[str] = None,  # SOAP-chart only
+    social_history: Optional[str] = None,  # SOAP-chart only
+    family_and_social_history: Optional[str] = None,  # non-SOAP-chart only
+    diets: Optional[str] = None,
+    life_style: Optional[str] = None,
+    instructions: Optional[str] = None,
+    symptoms: Optional[str] = None,  # non-SOAP-chart only
+    self_notes: Optional[str] = None,  # non-SOAP-chart only
+    follow_up_appointment: Optional[str] = None,  # non-SOAP-chart only
+    review_of_systems: Optional[str] = None,  # non-SOAP-chart only
+    condition_related_to: Optional[str] = None,  # non-SOAP-chart only
+    psychotherapy_notes: Optional[str] = None,  # not supported yet — always returns an error, see <instructions>
+
     # List action fields
     filter_by: Optional[Literal["Status.Signed", "Status.Unsigned", "Status.All"]] = None,
     start_date: Optional[date] = None,
@@ -344,11 +487,22 @@ async def manageEncounter(
 
     For updating encounters with template data:
     - action="update" with chief_complaint always saved as narrative fallback
-    - template_ids: comma-separated IDs of templates to attach to the encounter
-    - entries: JSON array string of populated template entries, e.g. '[{"entry_id":"123","answer":"text"}]'
+    - template_ids: comma-separated IDs of templates to attach to the encounter (SOAP-chart only)
+    - entries: JSON array string of populated template entries, e.g. '[{"entry_id":"123","answer":"text"}]' (SOAP-chart only)
     - Templates are attached first, then entries + chief_complaints saved together
     - entry_id values must come from getPracticeInfo(info_type='template_details') — hallucinated IDs are dropped client-side
-    
+
+    For writing encounter-note sections with action="update":
+    - The encounter is read first, for its patient, chart_type, sign status and note format (plain text or HTML). If that read fails, or the encounter belongs to a different patient, every write is refused (note-section fields, template_ids, entries and chief_complaint alike) and nothing is saved; the error says whether to retry, use action="list" to find the right encounter_id, or tell the user they don't have access
+    - Shared fields (any chart type): physical_examination, assessment_notes, treatment_notes, history_of_present_illness, past_medical_history, diets, life_style, instructions
+    - SOAP-chart only: template_ids, entries, family_history, social_history
+    - Non-SOAP-chart only (Comprehensive/Brief/Quick): family_and_social_history, symptoms, self_notes, follow_up_appointment, review_of_systems, condition_related_to
+    - Passing a field meant for the other chart type returns an error and saves nothing
+    - An empty string for any note-section field is dropped, not sent — it cannot be used to clear a section that already has content
+    - psychotherapy_notes is not supported yet and always returns an error — the save would replace the whole stored note and there's no way to read the current one back first
+    - An encounter whose chart_type comes back empty (a QuickRx chart, or an older paper chart — this tool can't tell them apart) refuses any write (note-section fields, template_ids, entries, or chief_complaint) with an error
+    - A signed encounter rejects every field in this list; unlock it first with action="unlock"
+
     Recommended workflow:
     1. Create encounter: manageEncounter(patient_id, appointment_id, action="create") — or without appointment: manageEncounter(patient_id, provider_id, facility_id, encounter_date, action="create")
     2. Add clinical data using managePatientVitals(), managePatientDrugs(), managePatientDiagnoses()
@@ -895,6 +1049,158 @@ async def manageEncounter(
                             "guidance": "To update an encounter, provide the encounter_id. Use action='review' first to verify encounter status."
                         }
 
+                    # The save replaces the whole stored psychotherapy note, and
+                    # no API route reads it back first — it lives in
+                    # PsychotherapyNotes, which the encounter read below doesn't
+                    # include — so this tool can't show what would be overwritten.
+                    # Refused outright rather than attempted blind.
+                    if psychotherapy_notes:
+                        return {
+                            "error": "psychotherapy_notes is not supported yet.",
+                            "guidance": "Saving it would replace the whole stored psychotherapy note with no way to read the current one back first. Use the EHR web app for psychotherapy notes for now.",
+                        }
+
+                    # Which chart type this encounter actually is decides both
+                    # which note-section fields are valid and which EHR endpoint
+                    # gets the free-text save (SOAP: /soap/encounters/{id};
+                    # Comprehensive/Brief/Quick: /patients/{patient_id}/encounters/
+                    # {encounter_id}/save — ChartsAPIHandler.saveSOAPNotes vs
+                    # ChartsBeanImpl.addOrUpdateEncounterNotes in charm-charmehr).
+                    # GET /encounters/{encounter_id} answers patient_id, chart_type,
+                    # is_signed and is_html_content together in one call, and
+                    # every write below depends on all four, so an encounter
+                    # that can't be confirmed is refused outright. That is safe
+                    # for normal use: the read has no chart-type branch and
+                    # LEFT JOINs the note tables, so SOAP charts and brand-new
+                    # encounters both come back.
+                    try:
+                        encounter_response = await client.get(f"/encounters/{encounter_id}")
+                    except Exception as e:
+                        logger.warning(f"Could not read encounter {encounter_id}: {e}")
+                        encounter_response = {"error": str(e) or type(e).__name__}
+                    if refusal := _refuse_unconfirmed_encounter(encounter_response, encounter_id, patient_id):
+                        return refusal
+
+                    encounter_info = encounter_response["encounter"]
+                    chart_type = encounter_info.get("chart_type")
+                    # Unlike the list endpoint's is_approved (used elsewhere in
+                    # this file), EntityXMLFormat.xml gives neither is_signed nor
+                    # is_html_content an explicit type="boolean" — their actual
+                    # wire encoding isn't pinned down (not verified live), so read
+                    # both defensively rather than only matching "true".
+                    is_signed = _is_truthy_flag(encounter_info.get("is_signed"))
+                    # Absent only on a brand-new encounter with no note row yet
+                    # (unverified live) — false is also what
+                    # addOrUpdateEncounterNotes already defaults to when is_html
+                    # is left out, so there's no existing content this could
+                    # mis-render.
+                    is_html = _is_truthy_flag(encounter_info.get("is_html_content"))
+
+                    note_field_values = {
+                        "physical_examination": physical_examination,
+                        "assessment_notes": assessment_notes,
+                        "treatment_notes": treatment_notes,
+                        "history_of_present_illness": history_of_present_illness,
+                        "past_medical_history": past_medical_history,
+                        "family_history": family_history,
+                        "social_history": social_history,
+                        "family_and_social_history": family_and_social_history,
+                        "diets": diets,
+                        "life_style": life_style,
+                        "instructions": instructions,
+                        "symptoms": symptoms,
+                        "self_notes": self_notes,
+                        "follow_up_appointment": follow_up_appointment,
+                        "review_of_systems": review_of_systems,
+                        "condition_related_to": condition_related_to,
+                    }
+                    write_attempted = bool(
+                        template_ids or entries or chief_complaint or any(note_field_values.values())
+                    )
+
+                    # A confirmed encounter with an empty chart_type is a
+                    # QuickRx chart — the EHR approves it and clears
+                    # CHART_NOTES_TYPE to null right at creation
+                    # (ChartsBeanImpl.java:736-750) — or an older paper chart;
+                    # GET /encounters/{encounter_id} can't tell the two apart
+                    # (no is_renewal or other marker on this read). It has to be
+                    # refused here because saveSoapChartDetails only rejects a
+                    # chart_type that is non-null and not SOAP — so a null one
+                    # sails through and gets SOAP note rows written onto a
+                    # chart that was never SOAP. Checked ahead of the signed
+                    # check below: unlocking a signed QuickRx/paper chart would
+                    # never make it writable, so leading with "is signed,
+                    # unlock first" here would be misleading.
+                    if write_attempted and not chart_type:
+                        return {
+                            "error": f"Encounter {encounter_id} has no chart_type on file, which this tool does not support.",
+                            "guidance": "This usually means a QuickRx chart (CharmHealth clears its chart_type right after creation) or an older paper chart. Use the EHR web app for this encounter.",
+                        }
+
+                    # A signed encounter rejects every one of these fields
+                    # server-side (ChartsAPIHandler.saveSoapChartDetails,
+                    # ChartsBeanImpl.addOrUpdateEncounterNotes), and attaching
+                    # templates to an encounter whose note save is then
+                    # rejected just leaves orphaned templates.
+                    if write_attempted and is_signed:
+                        return {
+                            "error": f"Encounter {encounter_id} is signed and cannot be modified.",
+                            "guidance": "Unlock it first with action='unlock' (a reason is required), then retry this update. Use action='review' to confirm sign status.",
+                        }
+
+                    # Defense-in-depth only: chart_type comes back null for a
+                    # real QuickRx chart (handled above), never the literal
+                    # string "QuickRx" — but if that ever changes (a different
+                    # EHR version, older data), refuse it the same way rather
+                    # than silently routing it through the non-SOAP save path,
+                    # whose field set was verified against Comprehensive/
+                    # Brief/Quick charts only.
+                    if write_attempted and str(chart_type).strip().lower() == "quickrx":
+                        return {
+                            "error": f"Encounter {encounter_id} is a QuickRx chart, which this tool does not support yet.",
+                            "guidance": "Use the EHR web app for this encounter.",
+                        }
+
+                    is_soap_chart = str(chart_type).strip().upper() == "SOAP"
+
+                    # SOAP-only and non-SOAP-only fields are mutually exclusive —
+                    # reject before attaching or saving anything, rather than
+                    # silently dropping the field or sending it to an endpoint
+                    # that doesn't recognize it.
+                    soap_only_fields = {
+                        "template_ids": template_ids,
+                        "entries": entries,
+                        "family_history": family_history,
+                        "social_history": social_history,
+                    }
+                    non_soap_only_fields = {
+                        "family_and_social_history": family_and_social_history,
+                        "symptoms": symptoms,
+                        "self_notes": self_notes,
+                        "follow_up_appointment": follow_up_appointment,
+                        "review_of_systems": review_of_systems,
+                        "condition_related_to": condition_related_to,
+                    }
+                    if not is_soap_chart:
+                        rejected = [name for name, value in soap_only_fields.items() if value]
+                        if rejected:
+                            guidance = (
+                                "Use family_and_social_history instead of family_history/social_history on a non-SOAP chart."
+                                if ("family_history" in rejected or "social_history" in rejected)
+                                else "These fields only apply to SOAP-chart encounters."
+                            )
+                            return {
+                                "error": f"{', '.join(rejected)} can only be used on a SOAP-chart encounter; this encounter is a {chart_type} chart.",
+                                "guidance": guidance,
+                            }
+                    else:
+                        rejected = [name for name, value in non_soap_only_fields.items() if value]
+                        if rejected:
+                            return {
+                                "error": f"{', '.join(rejected)} can only be used on a non-SOAP-chart encounter; this encounter is a SOAP chart.",
+                                "guidance": "These fields only apply to non-SOAP-chart (Comprehensive/Brief/Quick) encounters.",
+                            }
+
                     # Step 1: Attach templates (must happen before saving entries,
                     # since entries reference entry_ids that belong to attached templates)
                     # Templates may already be here: CharmHealth attaches a visit
@@ -955,12 +1261,70 @@ async def manageEncounter(
                             live_ids.add(template_id)  # a repeat later in the same call is skipped too
                             position += 1
 
-                    # Step 2: Save chief_complaints narrative + template entries together
+                    # Step 2: Save chief_complaints narrative + note sections (+
+                    # template entries, on a SOAP chart) together
                     update_data = {}
                     if chief_complaint:
                         update_data["chief_complaints"] = chief_complaint
-                    if entries:
-                        update_data["entries"] = entries
+                    if is_soap_chart:
+                        if entries:
+                            update_data["entries"] = entries
+                        soap_note_values = {
+                            "physical_examination": physical_examination,
+                            "assessment_notes": assessment_notes,
+                            "treatment_notes": treatment_notes,
+                            "history_of_present_illness": history_of_present_illness,
+                            "past_medical_history": past_medical_history,
+                            "family_history": family_history,
+                            "social_history": social_history,
+                            "diets": diets,
+                            "life_style": life_style,
+                            "instructions": instructions,
+                        }
+                        for param_name, write_key in _SOAP_NOTE_WRITE_KEYS.items():
+                            value = soap_note_values[param_name]
+                            if value:
+                                update_data[write_key] = value
+                        save_url = f"/soap/encounters/{encounter_id}"
+                    else:
+                        clinical_note_values = {
+                            "physical_examination": physical_examination,
+                            "assessment_notes": assessment_notes,
+                            "treatment_notes": treatment_notes,
+                            "history_of_present_illness": history_of_present_illness,
+                            "past_medical_history": past_medical_history,
+                            "family_and_social_history": family_and_social_history,
+                            "diets": diets,
+                            "life_style": life_style,
+                            "instructions": instructions,
+                            "symptoms": symptoms,
+                            "self_notes": self_notes,
+                            "follow_up_appointment": follow_up_appointment,
+                            "review_of_systems": review_of_systems,
+                            "condition_related_to": condition_related_to,
+                        }
+                        for param_name, write_key in _CLINICAL_NOTE_WRITE_KEYS.items():
+                            value = clinical_note_values[param_name]
+                            if value:
+                                update_data[write_key] = value
+                        save_url = f"/patients/{patient_id}/encounters/{encounter_id}/save"
+
+                        # addOrUpdateEncounterNotes re-sets PhysicianNotes.IS_HTML
+                        # on every call that reaches it — even one that only
+                        # sends chief_complaints — defaulting it to false unless
+                        # is_html: "Yes" is sent (ChartsBeanImpl.java 1202-1214).
+                        # Write back whatever format the note is already in
+                        # (read above) instead of silently flattening an HTML
+                        # note down to one raw-tag section.
+                        if update_data:
+                            if is_html:
+                                update_data = {
+                                    key: _as_html_note_value(value)
+                                    for key, value in update_data.items()
+                                }
+                                update_data["is_html"] = "Yes"
+                            else:
+                                update_data["is_html"] = "No"
 
                     attach_results = {}
                     if templates_attached:
@@ -975,12 +1339,18 @@ async def manageEncounter(
                     # reported the whole call as failed — discarding templates that
                     # had in fact attached.
                     if update_data:
-                        update_response = await client.post(f"/soap/encounters/{encounter_id}", data=update_data)
+                        update_response = await client.post(save_url, data=update_data)
                         if update_response.get("code") != "0":
+                            # client.post returns {"error": ...} rather than
+                            # raising on a non-"0" response, and that detail
+                            # (e.g. "encounter is signed") is the most useful
+                            # part of the failure — pass it through instead of
+                            # only the generic guidance below.
+                            detail = update_response.get("error") or update_response.get("message")
                             return {
-                                "error": "Failed to update encounter",
+                                "error": f"Failed to update encounter: {detail}" if detail else "Failed to update encounter",
                                 **attach_results,
-                                "guidance": "Saving the note content failed. Check that patient_id and encounter_id are correct and that entries use valid entry_ids from templates on this encounter. Templates listed in templates_attached did attach — don't re-attach them."
+                                "guidance": "Saving the note content failed. Check that patient_id and encounter_id are correct, that the encounter isn't signed, and that entries use valid entry_ids from templates on this encounter. Templates listed in templates_attached did attach — don't re-attach them."
                             }
 
                     guidance_parts = []
@@ -1003,7 +1373,7 @@ async def manageEncounter(
                         # no-op must not render as a failure.
                         "message": "Encounter updated successfully" if changed
                                    else "Update completed successfully; no changes were needed",
-                        "guidance": " ".join(guidance_parts) or "Nothing to change — every requested template was already attached.",
+                        "guidance": " ".join(guidance_parts) or "Nothing was saved: no field had a value. An empty string can't clear a section; use the EHR web app for that.",
                     })
             
         except Exception as e:
