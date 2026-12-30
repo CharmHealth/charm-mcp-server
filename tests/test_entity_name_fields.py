@@ -176,11 +176,12 @@ async def test_manage_encounter_review_adds_provider_name(monkeypatch) -> None:
              "is_approved": "true"},
         ]},
         "/patients/p1": {"patient": {"patient_id": "p1"}},
-        "/patients/p1/vitals": {"vital_entries": []},
-        "/patients/p1/diagnoses": {"diagnoses": []},
-        "/patients/p1/medications": {"medications": []},
         "/patients/p1/supplements": {"supplements": []},
-        "/labs/orders": {"lab_orders": []},
+        "/soap/encounters/e1": {"soap_encounter": {"templates": [], "entries": [], "notes": {}}},
+        "/encounters/e1": {"encounter": {
+            "vital_entry": {"vitals": []}, "diagnoses": [], "medications": [],
+            "supplements": [], "lab_order": {"order_tests": []}, "notes": {},
+        }},
     })
     _patch_client(monkeypatch, encounter_management, fake)
 
@@ -191,6 +192,9 @@ async def test_manage_encounter_review_adds_provider_name(monkeypatch) -> None:
     info = result["encounter_details"]["encounter_info"]
     assert info["provider"] == "Dr. Alex Doe"
     assert info["provider_name"] == "Dr. Alex Doe"
+    # Exercises the real success path of the supplements visit-date
+    # fallback (CH-2105), not its exception branch.
+    assert "supplements_unavailable" not in result["encounter_details"]
 
 
 @pytest.mark.asyncio
